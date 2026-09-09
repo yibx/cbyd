@@ -1,0 +1,15 @@
+{
+    "sensor_cfg": {
+        "sensor_name": "isx_031",
+        "sensor_width": "1920",
+        "sensor_height": "1536",
+        "config_table": "../config/sensor/table/ALG_MADE_0103101_9296_96717_6G_ISX031_YUV422_1920_1536_MIPI_4LANES_30FPS_MFP0_Master_CAPBOX_1_CH_V1_0.txt"
+    },
+
+    "deserdes_cfg": {
+        "channel_id": "0",
+        "des_mode": "1",
+        "camera_num": "1",
+        "data_type": "30"
+    }
+}

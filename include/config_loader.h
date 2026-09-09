@@ -19,10 +19,21 @@ struct LidarConfig
     int data_port;
 };
 
+struct CamConfig
+{
+    std::string name;
+    std::string dev_ip;
+    std::string local_ip;
+    int dev_port;
+    int data_port;
+};
+
 struct AllLidarConfigs
 {
     LidarConfig lidarA;
     LidarConfig lidarB;
+    CamConfig camA;
+    CamConfig camB;
     // 顶层开关
     int debug_save = 0;
     int ship_monitor = 0;
@@ -98,6 +109,31 @@ struct MqttConfigParam
     int reconnect_interval;
 };
 
+// 船舶虚拟质心配置，码头坐标系下
+struct CenterConfigParam
+{
+    float ship_virt_cx;
+    float ship_virt_cy;
+    float ship_virt_cz;
+};
+
+// 船艏虚拟质心配置，码头坐标系下
+struct HeaderCenterConfigParam
+{
+    float ship_virt_cx;
+    float ship_virt_cy;
+    float ship_virt_cz;
+};
+
+// 船伟虚拟质心配置，码头坐标系下
+struct TailCenterConfigParam
+{
+    float ship_virt_cx;
+    float ship_virt_cy;
+    float ship_virt_cz;
+};
+
+
 // 单台雷达6自由度外参
 struct RadarExtrinsic
 {
@@ -132,6 +168,10 @@ struct RadarGlobalConfig
     double base_update_interval_min = 300.0;
 
     MqttConfigParam mqtt_cfg;
+
+    CenterConfigParam ship_virtual_center;
+    HeaderCenterConfigParam header_virtual_center;
+    TailCenterConfigParam tail_virtual_center;
 };
 
 bool loadMonitorConfig(const std::string& yaml_path, RadarGlobalConfig& outConfig);

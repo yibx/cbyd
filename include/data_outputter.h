@@ -94,15 +94,8 @@ public:
 
     // MQTT连接回调
     void connCallback(bool connected);
-
-    // 船体首尾位置计算 + 存入历史
-    void calcShipBowSternPos(const SixDofResult& r);
-    // 差分计算首尾加速度 cm/s²
-    void getBowSternAcc(float& bX, float& bY, float& bZ, float& sX, float& sY, float& sZ);
     // 欧拉XYZ转旋转矩阵
     Eigen::Matrix3f eulerXYZToRot(float rx, float ry, float rz);
-    // 插入历史轨迹缓存
-    void pushHistory(uint64_t ts, const Eigen::Vector3f& bow, const Eigen::Vector3f& stern);
 
     // 原始同步接口（内部改为仅投递任务不阻塞）
     bool writeToDatabase(const SixDofResult& r);

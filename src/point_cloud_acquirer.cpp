@@ -5,6 +5,7 @@
 #include <IncludeFile.h>
 #include <pcl/io/pcd_io.h>
 #include "system_state_manager.h"
+#include "srt_capture_workflow.h"
 #include "Logger.h" 
 #include "file_clean.h"
 
@@ -17,11 +18,12 @@ using namespace std::chrono;
 #include <Eigen/Dense>
 #include <pcl/common/transforms.h>
 
-#define MAX_RETRY_LIDAR 100 // 雷达数据获取失败最大重试次数
-#define SLEEP_NO_LIDAR_DATA 100 // 获取雷达数据失败时的休眠时间（毫秒）
+#define SLEEP_NO_LIDAR_DATA 5000 // 获取雷达数据失败时的休眠时间（毫秒）
 #define SLEEP_FRAME_ERROR 5 // 点云帧异常时的休眠时间（毫秒）
 #define ENTER_LIDAR_TIMEOUT 2 // 雷达数据进入队列的超时时间（毫秒）
-#define DELAY_GET_LIDAR 300 // 雷达数据获取间隔时间（毫秒）
+#define DELAY_GET_LIDAR 950 // 雷达数据获取间隔时间（毫秒）
+
+#define NTP_TO_UTC 2208988800000   //
 
 // 初始化背景差分处理器，加载背景点云
 bool PointCloudAcquirer::initLidarBgProcessor(LidarBgDiff& proc, int lidar_sel) {
@@ -76,7 +78,7 @@ PointCloudAcquirer::PointCloudAcquirer(
 void PointCloudAcquirer::start() {
     
     if (!loadLidarConfigs("../dev_config.yaml", lidarCfg_)){
-        std::string err_msg = "雷达配置加载失败，请检查dev_config.yaml文件";
+        std::string err_msg = "配置加载失败，请检查dev_config.yaml文件";
         LOG_ERROR("ACQUIRER", err_msg);
         return;
     }
@@ -86,24 +88,27 @@ void PointCloudAcquirer::start() {
         return;
     }
 
+    // SRT库全局初始化（全局仅需一次，多实例共享底层srt库）
+    srt_startup();
+
     if (is_running_) return;
     is_running_ = true;
 
     thread_radar1_ = std::thread(&PointCloudAcquirer::acquireRadar1Loop, this);
-    thread_radar2_ = std::thread(&PointCloudAcquirer::acquireRadar2Loop, this);
+    //thread_radar2_ = std::thread(&PointCloudAcquirer::acquireRadar2Loop, this);
 
     thread_camera1_ = std::thread(&PointCloudAcquirer::acquireCamera1Loop, this);
-    thread_camera2_ = std::thread(&PointCloudAcquirer::acquireCamera2Loop, this);
+    //thread_camera2_ = std::thread(&PointCloudAcquirer::acquireCamera2Loop, this);
 }
 
 void PointCloudAcquirer::stop() {
     is_running_ = false;
 
     if (thread_radar1_.joinable()) thread_radar1_.join();
-    if (thread_radar2_.joinable()) thread_radar2_.join();
+    //if (thread_radar2_.joinable()) thread_radar2_.join();
 
     if (thread_camera1_.joinable()) thread_camera1_.join();
-    if (thread_camera2_.joinable()) thread_camera2_.join();
+    //if (thread_camera2_.joinable()) thread_camera2_.join();
 }
 
 // 读取PCD文件，成功返回点云智能指针，失败返回空指针
@@ -132,8 +137,6 @@ void PointCloudAcquirer::acquireRadar1Loop() {
     LidarDataA->setPortAndIP(lidarCfg_.lidarA.dev_port, lidarCfg_.lidarA.data_port, lidarCfg_.lidarA.local_ip);
     LidarDataA->LidarStart();
 
-    int try_get_cloud = 0;
-
     // 线程内部
     if (lidarCfg_.ship_monitor) {
         if (!initLidarBgProcessor(bg_a_proc_, 0)) {
@@ -141,25 +144,27 @@ void PointCloudAcquirer::acquireRadar1Loop() {
             lidarCfg_.ship_monitor = 0; 
         } 
     }
-    PointCloudT::Ptr cloud = loadPcdFile("/home/hz/CBYD/bg_berth/L_A_Lidar_bg.pcd");
-
+    //PointCloudT::Ptr cloud = loadPcdFile("/home/hz/CBYD/bg_berth/L_A_Lidar_bg.pcd");
+    // 刚开始两帧删除，存在点云缺失的情况
+    int remove_num = 0;
+    // 在线状态
+    bool isonline = false;
+    auto last_base_update_tp_ = std::chrono::steady_clock::now();
+    
     while (is_running_) {
-#if 0
+	// 五秒超时重新读取
         if (!LidarDataA->isFrameOK) {
             this_thread::sleep_for(milliseconds(SLEEP_NO_LIDAR_DATA));
-	        if (try_get_cloud > MAX_RETRY_LIDAR) {
-                std::string err_msg = lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + "点云接收超时";
-            	SM::instance().reportError(
-                	ModuleType::ACQUIRER,
-                	ErrorLevel::STATUS_ERROR,
-               		err_msg
-            		);
-		        try_get_cloud = 0;
-	        }
-	        try_get_cloud++;
+            std::string err_msg = lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + "点云接收超时";
+            LOG_ERROR("ACQUIRER", err_msg);
+            SM::instance().reportError(
+                ModuleType::ACQUIRER,
+                ErrorLevel::STATUS_ERROR,
+               	err_msg
+            );
+	    isonline = false;
             continue;
         }
-	    try_get_cloud = 0;
 
         shared_ptr<vector<MuchLidarData>> temp;
         string info;
@@ -168,12 +173,31 @@ void PointCloudAcquirer::acquireRadar1Loop() {
             continue;
         }
 
-        uint64_t ts = temp->back().Mtimestamp_nsce;
+	if (remove_num < 2) {
+	    remove_num++;
+	    continue;
+	}
+	// 发送正常状态
+	if (!isonline) {
+	    std::string info_msg = lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + "点云接收正常";
+            LOG_ERROR("ACQUIRER", info_msg);
+            SM::instance().reportError(
+                ModuleType::ACQUIRER,
+                ErrorLevel::STATUS_OK,
+                info_msg
+            );
+	    isonline = true;
+	}
+
+        uint64_t ts = temp->back().Mtimestamp_nsce / 1000000 - NTP_TO_UTC;
         PointCloudT::Ptr cloud(new PointCloudT);
         cloud->reserve(100000);
 
         for (auto& p : *temp) {
-            cloud->push_back(PointT(p.X, p.Y, p.Z));
+	#if 0
+	    if ((p.Z > -0.4163) && (p.Z < 1) && (-0.634 * p.X + 0.773 * p.Y > 1.08) && (-0.634 * p.X + 0.773 * p.Y < 7.22) && (0.634 * p.Y + 0.773 * p.X > 0.7) && (0.634 * p.Y + 0.773 * p.X < 3.7))
+        #endif
+	    cloud->push_back(PointT(p.X, p.Y, p.Z));
         }
 
 
@@ -201,7 +225,10 @@ void PointCloudAcquirer::acquireRadar1Loop() {
             }
         }
 
-        if (lidarCfg_.debug_save) {
+        auto now_tp = std::chrono::steady_clock::now();
+        double sec_f_diff = duration<double>(now_tp - last_base_update_tp_).count();
+        if ((lidarCfg_.debug_save) && (sec_f_diff >= 3600)) {
+	    last_base_update_tp_ = now_tp;
             const std::string pcd_dir = "./pcd_debug";
             MakeDirLinux(pcd_dir);
             CleanOldPcdLinux(pcd_dir, lidarCfg_.save_min);
@@ -227,11 +254,6 @@ void PointCloudAcquirer::acquireRadar1Loop() {
             while (!queueA_->enqueue({ lidarCfg_.lidarA.lidar_ip, "A", ts, cloud }) && is_running_) {
                 this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
             }
-        }
-#endif
-        
-        while (!queueA_->enqueue({ lidarCfg_.lidarA.lidar_ip, "A", 19999999999, cloud }) && is_running_) {
-            this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
         }
 
         this_thread::sleep_for(milliseconds(DELAY_GET_LIDAR));
@@ -269,26 +291,25 @@ void PointCloudAcquirer::acquireRadar2Loop() {
             lidarCfg_.ship_monitor = 0; 
         } 
     }
-    PointCloudT::Ptr cloud = loadPcdFile("/home/hz/CBYD/bg_berth/L_B_Lidar_bg.pcd");
+    //PointCloudT::Ptr cloud = loadPcdFile("/home/hz/CBYD/bg_berth/L_B_Lidar_bg.pcd");
 
-    int try_get_cloud = 0;
+    int remove_num = 0;
+    bool isonline = false;
+    auto last_base_update_tp_ = std::chrono::steady_clock::now();
     while (is_running_) {
-#if 0
+
         if (!LidarDataB->isFrameOK) {
             this_thread::sleep_for(milliseconds(SLEEP_NO_LIDAR_DATA));
-            if (try_get_cloud > 100) {
-                std::string err_msg = lidarCfg_.lidarB.name + ",ip:" + lidarCfg_.lidarB.lidar_ip + "点云接收超时";
-                SM::instance().reportError(
-                        ModuleType::ACQUIRER,
-                        ErrorLevel::STATUS_ERROR,
-                        err_msg
-                        );
-                try_get_cloud = 0;
-            }
-            try_get_cloud++;
+            std::string err_msg = lidarCfg_.lidarB.name + ",ip:" + lidarCfg_.lidarB.lidar_ip + "点云接收超时";
+            LOG_ERROR("ACQUIRER", err_msg);
+            SM::instance().reportError(
+                ModuleType::ACQUIRER,
+                ErrorLevel::STATUS_ERROR,
+                err_msg
+            );
+	    isonline = false;
             continue;
         }
-        try_get_cloud = 0;
 
         shared_ptr<vector<MuchLidarData>> temp;
         string info;
@@ -297,12 +318,31 @@ void PointCloudAcquirer::acquireRadar2Loop() {
             continue;
         }
 
-        uint64_t ts = temp->back().Mtimestamp_nsce;
+	if (remove_num < 2) {
+	    remove_num++;
+            continue;
+        }
+
+	// 发送正常状态
+        if (!isonline) {
+            std::string info_msg = lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + "点云接收正常";
+            LOG_ERROR("ACQUIRER", info_msg);
+            SM::instance().reportError(
+                ModuleType::ACQUIRER,
+                ErrorLevel::STATUS_OK,
+                info_msg
+            );
+            isonline = true;
+        }
+
+        uint64_t ts = temp->back().Mtimestamp_nsce / 1000000 - NTP_TO_UTC;
         PointCloudT::Ptr cloud(new PointCloudT);
         cloud->reserve(100000);
 
         for (auto& p : *temp) {
-             cloud->push_back(PointT(p.X, p.Y, p.Z));
+	     if ((p.Z > -0.4448) && (p.Z < 1) && (-0.485 * p.X - 0.8745 * p.Y < -1.616) && (-0.485 * p.X - 0.8745 * p.Y > -7.716) && (-0.8745 * p.X + 0.485 * p.Y < 3.6865) && (-0.8745 * p.X + 0.485 * p.Y > 0.6865)) {
+	     	cloud->push_back(PointT(p.X, p.Y, p.Z));
+	     }
         }
 
         PointCloudT::Ptr ship_out; // 先空智能指针
@@ -325,7 +365,10 @@ void PointCloudAcquirer::acquireRadar2Loop() {
             }
         }
 
-        if (lidarCfg_.debug_save) {
+        auto now_tp = std::chrono::steady_clock::now();
+        double sec_f_diff = duration<double>(now_tp - last_base_update_tp_).count();
+        if ((lidarCfg_.debug_save) && (sec_f_diff >= 3600)) {
+	    last_base_update_tp_ = now_tp;
             const std::string pcd_dir = "./pcd_debug";
             MakeDirLinux(pcd_dir);
             CleanOldPcdLinux(pcd_dir, lidarCfg_.save_min);
@@ -352,10 +395,7 @@ void PointCloudAcquirer::acquireRadar2Loop() {
                 this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
             }
         }
-#endif
-        while (!queueB_->enqueue({ lidarCfg_.lidarB.lidar_ip, "B", 19999999999, cloud }) && is_running_) {
-            this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
-        }
+
         this_thread::sleep_for(milliseconds(DELAY_GET_LIDAR));
     }
 
@@ -368,19 +408,114 @@ void PointCloudAcquirer::acquireRadar2Loop() {
 }
 
 void PointCloudAcquirer::acquireCamera1Loop() {
+    std::stringstream ss;
+    ss << "name:" << lidarCfg_.camA.name
+       << ",ip:" << lidarCfg_.camA.dev_ip
+       << ",dev_port:" << lidarCfg_.camA.dev_port
+       << ",data_port:" << lidarCfg_.camA.data_port
+       << ",local_ip:" << lidarCfg_.camA.local_ip
+       << ",monitor:" << lidarCfg_.ship_monitor
+       << ",save:" << lidarCfg_.debug_save;
+    std::string dev_info = ss.str();
+
+    LOG_INFO("ACQUIRER", dev_info);
+    // 启动相机，子线程独立运行
+    SrtCaptureWorkflow cam1(lidarCfg_.camA.dev_ip, lidarCfg_.camA.name);
+    if (lidarCfg_.debug_save) {
+    	cam1.enableSave(true);  
+	string save_path = "./uyvy/" + lidarCfg_.camA.name + "/";
+        MakeDirLinux(save_path);
+    }
+
+    bool started = false;
 
     while (is_running_) {
-        // 接收左相机
-        std::cout << "accept left camera info" << std::endl;
-        this_thread::sleep_for(seconds(30));
+        if (!started) {
+            started = cam1.startWorkflow();
+	    
+	    std::string info_msg = lidarCfg_.camA.name + ",ip:" + lidarCfg_.camA.dev_ip + "相机开始接收";
+            LOG_ERROR("ACQUIRER", info_msg);
+            SM::instance().reportError(
+                ModuleType::ACQUIRER,
+                ErrorLevel::STATUS_OK,
+                info_msg
+            );
+	    
+            cam1.waitWorkflowDone();
+            started = false;
+        }
+
+	// 发送状态
+        if (!started) {
+            std::string error_msg = lidarCfg_.camA.name + ",ip:" + lidarCfg_.camA.dev_ip + "相机接收异常";
+            LOG_ERROR("ACQUIRER", error_msg);
+            SM::instance().reportError(
+                ModuleType::ACQUIRER,
+                ErrorLevel::STATUS_ERROR,
+                error_msg
+            );
+        }
+
+        this_thread::sleep_for(seconds(5));
     }
+    // Ctrl+C触发退出后，再停止、等待线程回收
+    cam1.stopWorkflow();
+    cam1.waitWorkflowDone(); 
+
 }
 
 void PointCloudAcquirer::acquireCamera2Loop() {
+    std::stringstream ss;
+    ss << "name:" << lidarCfg_.camB.name
+       << ",ip:" << lidarCfg_.camB.dev_ip
+       << ",dev_port:" << lidarCfg_.camB.dev_port
+       << ",data_port:" << lidarCfg_.camB.data_port
+       << ",local_ip:" << lidarCfg_.camB.local_ip
+       << ",monitor:" << lidarCfg_.ship_monitor
+       << ",save:" << lidarCfg_.debug_save;
+    std::string dev_info = ss.str();
 
-    while (is_running_) {
-        // 接受右相机
-        std::cout << "accept right camera info" << std::endl;
-        this_thread::sleep_for(seconds(30));
+    LOG_INFO("ACQUIRER", dev_info);
+    SrtCaptureWorkflow cam2(lidarCfg_.camB.dev_ip, lidarCfg_.camB.name);
+    if (lidarCfg_.debug_save) {
+	cam2.enableSave(true);
+	string save_path = "./uyvy/" + lidarCfg_.camB.name + "/";
+	MakeDirLinux(save_path);
     }
+
+    bool started = false;
+    while (is_running_) {
+        if (!started) {
+            started = cam2.startWorkflow();
+
+	    std::string info_msg = lidarCfg_.camB.name + ",ip:" + lidarCfg_.camB.dev_ip + "相机开始接收";
+            LOG_ERROR("ACQUIRER", info_msg);
+            SM::instance().reportError(
+                ModuleType::ACQUIRER,
+                ErrorLevel::STATUS_OK,
+                info_msg
+            );
+
+
+            cam2.waitWorkflowDone(); 
+            started = false;
+        }
+
+	// 发送状态
+        if (!started) {
+            std::string error_msg = lidarCfg_.camB.name + ",ip:" + lidarCfg_.camB.dev_ip + "相机接收异常";
+            LOG_ERROR("ACQUIRER", error_msg);
+            SM::instance().reportError(
+                ModuleType::ACQUIRER,
+                ErrorLevel::STATUS_ERROR,
+                error_msg
+            );
+        }
+
+
+        this_thread::sleep_for(seconds(5));
+    }
+    // Ctrl+C触发退出后，再停止、等待线程回收
+    cam2.stopWorkflow();
+    cam2.waitWorkflowDone(); 
 }

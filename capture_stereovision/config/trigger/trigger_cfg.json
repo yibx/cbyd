@@ -1,0 +1,55 @@
+{
+    "trigger_mode": 2,
+    "period_us": 33333,
+    "param_count": 8,
+    "channel_para":[
+        {
+            "channel": 0,
+            "trigger_delay_time_us": 0,
+            "trigger_valid_time_us": 1000,
+            "trigger_polarity": 0
+        },
+        {
+            "channel": 1,
+            "trigger_delay_time_us": 0,
+            "trigger_valid_time_us": 1000,
+            "trigger_polarity": 0
+        },
+        {
+            "channel": 2,
+            "trigger_delay_time_us": 0,
+            "trigger_valid_time_us": 1000,
+            "trigger_polarity": 0
+        },
+        {
+            "channel": 3,
+            "trigger_delay_time_us": 0,
+            "trigger_valid_time_us": 1000,
+            "trigger_polarity": 0
+        },
+        {
+            "channel": 4,
+            "trigger_delay_time_us": 0,
+            "trigger_valid_time_us": 1000,
+            "trigger_polarity": 0
+        },
+        {
+            "channel": 5,
+            "trigger_delay_time_us": 0,
+            "trigger_valid_time_us": 1000,
+            "trigger_polarity": 0
+        },
+        {
+            "channel": 6,
+            "trigger_delay_time_us": 0,
+            "trigger_valid_time_us": 1000,
+            "trigger_polarity": 0
+        },
+        {
+            "channel": 7,
+            "trigger_delay_time_us": 0,
+            "trigger_valid_time_us": 1000,
+            "trigger_polarity": 0
+        }
+    ]
+}

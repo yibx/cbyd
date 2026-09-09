@@ -76,6 +76,8 @@ private:
     std::ofstream fusion_csv_;
     std::mutex fusion_csv_mtx_;
     bool fusion_header_wrote_ = false;
+
+    Eigen::Vector3f ship_center_base_dock_; // 基准帧下的码头全局坐标系虚拟质心
 };
 
 #endif
