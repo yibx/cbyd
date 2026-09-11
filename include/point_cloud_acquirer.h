@@ -9,6 +9,7 @@
 #include <pcl/point_cloud.h>
 #include "config_loader.h"
 #include "lidar_bg_diff.h"
+#include "ship_static_detector.h"
 
 using PointT = pcl::PointXYZ;
 using PointCloudT = pcl::PointCloud<PointT>;
@@ -59,6 +60,9 @@ private:
     RadarGlobalConfig monitor_cfg_;
     LidarBgDiff bg_a_proc_;
     LidarBgDiff bg_b_proc_;
+
+    std::shared_ptr<ShipStaticDetector> ship_detector_a_;
+    std::shared_ptr<ShipStaticDetector> ship_detector_b_;
 };
 
 #endif

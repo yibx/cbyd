@@ -89,7 +89,7 @@
 #define HAVE_SETPROCTITLE 0
 #endif
 
-#define WITH_OPENSSL 1
+/* #undef WITH_OPENSSL */
 /* #undef WITH_GNUTLS */
 /* #undef WITH_MBEDTLS */
 /* #undef ENABLE_UDS */

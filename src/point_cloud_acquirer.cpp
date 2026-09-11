@@ -9,6 +9,7 @@
 #include "Logger.h" 
 #include "file_clean.h"
 
+
 using SM = SystemStateManager;
 
 using namespace std;
@@ -143,6 +144,13 @@ void PointCloudAcquirer::acquireRadar1Loop() {
             LOG_WARN("ACQUIRER", "雷达A背景差分初始化失败，船舶监测关闭");
             lidarCfg_.ship_monitor = 0; 
         } 
+    } else {
+        ShipStaticDetector::Config cfg;
+        cfg.pos_threshold_m = 0.05;         // 5cm
+        cfg.min_roi_point_num = 10;         // ROI最少10个点
+        cfg.consecutive_frame_count = 5;    // 需要连续5次相邻帧差值达标（6帧数据）
+        cfg.static_hold_sec = 2.0;          // 防抖时间窗：满足帧条件后，持续稳定2s，判定船舶静止
+        ship_detector_a_ = std::make_shared<ShipStaticDetector>(cfg);
     }
     //PointCloudT::Ptr cloud = loadPcdFile("/home/hz/CBYD/bg_berth/L_A_Lidar_bg.pcd");
     // 刚开始两帧删除，存在点云缺失的情况
@@ -223,6 +231,14 @@ void PointCloudAcquirer::acquireRadar1Loop() {
                                   ", center_y: " + std::to_string(ship_status.pose.center_y);
                 LOG_INFO("ACQUIRER", log_msg);
             }
+        } else {
+            ship_out.reset(new PointCloudT); 
+            ship_out->reserve(cloud->size());
+            auto state = ship_detector_a_->processFrame(cloud, ship_out, ts);
+            if(!ship_detector_a_->isShipStatic())
+            {
+                continue;
+            }
         }
 
         auto now_tp = std::chrono::steady_clock::now();
@@ -245,15 +261,9 @@ void PointCloudAcquirer::acquireRadar1Loop() {
                 LOG_INFO("ACQUIRER", log_msg);
             }
         }
-
-        if (lidarCfg_.ship_monitor && ship_out) {
-            while (!queueA_->enqueue({ lidarCfg_.lidarA.lidar_ip, "A", ts, ship_out }) && is_running_) {
-                this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
-            }
-        } else {
-            while (!queueA_->enqueue({ lidarCfg_.lidarA.lidar_ip, "A", ts, cloud }) && is_running_) {
-                this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
-            }
+        // 入队
+        while (!queueA_->enqueue({ lidarCfg_.lidarA.lidar_ip, "A", ts, ship_out }) && is_running_) {
+            this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
         }
 
         this_thread::sleep_for(milliseconds(DELAY_GET_LIDAR));
@@ -290,6 +300,13 @@ void PointCloudAcquirer::acquireRadar2Loop() {
             LOG_ERROR("ACQUIRER", "雷达B背景差分初始化失败，船舶监测关闭");
             lidarCfg_.ship_monitor = 0; 
         } 
+    } else {
+        ShipStaticDetector::Config cfg;
+        cfg.pos_threshold_m = 0.05;         // 5cm
+        cfg.min_roi_point_num = 10;         // ROI最少10个点
+        cfg.consecutive_frame_count = 5;    // 需要连续5次相邻帧差值达标（6帧数据）
+        cfg.static_hold_sec = 2.0;          // 防抖时间窗：满足帧条件后，持续稳定2s，判定船舶静止
+        ship_detector_b_ = std::make_shared<ShipStaticDetector>(cfg);
     }
     //PointCloudT::Ptr cloud = loadPcdFile("/home/hz/CBYD/bg_berth/L_B_Lidar_bg.pcd");
 
@@ -307,7 +324,7 @@ void PointCloudAcquirer::acquireRadar2Loop() {
                 ErrorLevel::STATUS_ERROR,
                 err_msg
             );
-	    isonline = false;
+	        isonline = false;
             continue;
         }
 
@@ -318,14 +335,14 @@ void PointCloudAcquirer::acquireRadar2Loop() {
             continue;
         }
 
-	if (remove_num < 2) {
-	    remove_num++;
+	    if (remove_num < 2) {
+	        remove_num++;
             continue;
         }
 
 	// 发送正常状态
         if (!isonline) {
-            std::string info_msg = lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + "点云接收正常";
+            std::string info_msg = lidarCfg_.lidarB.name + ",ip:" + lidarCfg_.lidarB.lidar_ip + "点云接收正常";
             LOG_ERROR("ACQUIRER", info_msg);
             SM::instance().reportError(
                 ModuleType::ACQUIRER,
@@ -340,12 +357,15 @@ void PointCloudAcquirer::acquireRadar2Loop() {
         cloud->reserve(100000);
 
         for (auto& p : *temp) {
-	     if ((p.Z > -0.4448) && (p.Z < 1) && (-0.485 * p.X - 0.8745 * p.Y < -1.616) && (-0.485 * p.X - 0.8745 * p.Y > -7.716) && (-0.8745 * p.X + 0.485 * p.Y < 3.6865) && (-0.8745 * p.X + 0.485 * p.Y > 0.6865)) {
-	     	cloud->push_back(PointT(p.X, p.Y, p.Z));
-	     }
+        #if 0
+	        if ((p.Z > -0.4448) && (p.Z < 1) && (-0.485 * p.X - 0.8745 * p.Y < -1.616) && (-0.485 * p.X - 0.8745 * p.Y > -7.716) && (-0.8745 * p.X + 0.485 * p.Y < 3.6865) && (-0.8745 * p.X + 0.485 * p.Y > 0.6865)) {
+	        	cloud->push_back(PointT(p.X, p.Y, p.Z));
+	        }
+        #endif
+            cloud->push_back(PointT(p.X, p.Y, p.Z));
         }
 
-        PointCloudT::Ptr ship_out; // 先空智能指针
+        PointCloudT::Ptr ship_out;
         if (lidarCfg_.ship_monitor) {
             ship_out.reset(new PointCloudT); // 仅开启船舶监测才分配内存
             ship_out->reserve(cloud->size());
@@ -362,6 +382,14 @@ void PointCloudAcquirer::acquireRadar2Loop() {
             } else if (ship_status.status == ShipMonitorStatus::SHIP_STABLE) {
                 log_msg = "[B] Ship stable, center_x: " + std::to_string(ship_status.pose.center_x) + ", center_y: " + std::to_string(ship_status.pose.center_y);
                 LOG_INFO("ACQUIRER", log_msg);
+            }
+        } else {
+            ship_out.reset(new PointCloudT); 
+            ship_out->reserve(cloud->size());
+            auto state = ship_detector_b_->processFrame(cloud, ship_out, ts);
+            if(!ship_detector_b_->isShipStatic())
+            {
+                continue;
             }
         }
 
@@ -385,17 +413,11 @@ void PointCloudAcquirer::acquireRadar2Loop() {
                 LOG_INFO("ACQUIRER", log_msg);
             }
         }
-
-        if (lidarCfg_.ship_monitor && ship_out) {
-            while (!queueB_->enqueue({ lidarCfg_.lidarB.lidar_ip, "B", ts, ship_out }) && is_running_) {
-                this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
-            }
-        } else {
-            while (!queueB_->enqueue({ lidarCfg_.lidarB.lidar_ip, "B", ts, cloud }) && is_running_) {
-                this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
-            }
+        // 入队
+        while (!queueB_->enqueue({ lidarCfg_.lidarB.lidar_ip, "B", ts, ship_out }) && is_running_) {
+            this_thread::sleep_for(milliseconds(ENTER_LIDAR_TIMEOUT));
         }
-
+        
         this_thread::sleep_for(milliseconds(DELAY_GET_LIDAR));
     }
 

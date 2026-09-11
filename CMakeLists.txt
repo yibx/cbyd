@@ -19,7 +19,8 @@ add_definitions(${PCL_DEFINITIONS})
 
 add_executable(cbyd ./src/main.cpp ./src/point_cloud_acquirer.cpp ./src/point_cloud_fuser.cpp
 ./src/six_dof_calculator.cpp ./src/data_outputter.cpp ./src/system_state_manager.cpp ./src/wharf_dock_checker.cpp 
-./src/Logger.cpp ./src/config_loader.cpp ./src/lidar_bg_diff.cpp ./src/industrial_mqtt_client.cpp ./src/file_clean.cpp ./include/stereovision/srt_capture_workflow.cpp ./include/stereovision/srt_controller.cpp ./include/stereovision/srt_receiver.cpp)
+./src/Logger.cpp ./src/config_loader.cpp ./src/lidar_bg_diff.cpp ./src/industrial_mqtt_client.cpp ./src/file_clean.cpp ./src/ship_static_detector.cpp
+./include/stereovision/srt_capture_workflow.cpp ./include/stereovision/srt_controller.cpp ./include/stereovision/srt_receiver.cpp)
  
 target_link_libraries (cbyd ${PCL_LIBRARIES} yaml-cpp pthread hv srt) 
 #install(TARGETS test_pcl RUNTIME DESTINATION bin)
