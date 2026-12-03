@@ -134,65 +134,6 @@ Eigen::Matrix3f ConcreteDataOutputter::eulerXYZToRot(float rx, float ry, float r
     return (az * ay * ax).matrix();
 }
 
-void ConcreteDataOutputter::pushHistory(uint64_t ts, const Eigen::Vector3f& bow, const Eigen::Vector3f& stern) {
-    std::lock_guard<std::mutex> lock(hist_mtx_);
-    ShipPosRecord rec;
-    rec.ts = ts;
-    rec.bow = bow;
-    rec.stern = stern;
-    pos_history_.push_back(rec);
-    while (pos_history_.size() > MAX_HIST) {
-        pos_history_.pop_front();
-    }
-}
-
-void ConcreteDataOutputter::calcShipBowSternPos(const SixDofResult& r) {
-    // cm 转 m：质心全局平移
-    Eigen::Vector3f t_center(r.tx / 100.0f, r.ty / 100.0f, r.tz / 100.0f);
-    // 欧拉角构造旋转矩阵
-    Eigen::Matrix3f R = eulerXYZToRot(r.rx, r.ry, r.rz);
-    // 船体局部艏尾点
-    float L = static_cast<float>(r.ship_length);
-    Eigen::Vector3f P_bow_body(L / 2.0f, 0.0f, 0.0f);
-    Eigen::Vector3f P_stern_body(-L / 2.0f, 0.0f, 0.0f);
-    // 刚体变换得到码头全局坐标
-    Eigen::Vector3f bow_global = R * P_bow_body + t_center;
-    Eigen::Vector3f stern_global = R * P_stern_body + t_center;
-    // 存入历史队列
-    pushHistory(r.timestamp, bow_global, stern_global);
-}
-
-void ConcreteDataOutputter::getBowSternAcc(float& bX, float& bY, float& bZ, float& sX, float& sY, float& sZ) {
-    bX = bY = bZ = 0.0f;
-    sX = sY = sZ = 0.0f;
-
-    std::lock_guard<std::mutex> lock(hist_mtx_);
-    if (pos_history_.size() < 3)
-        return;
-
-    const auto& h0 = pos_history_[0];
-    const auto& h1 = pos_history_[1];
-    const auto& h2 = pos_history_[2];
-
-    double dt_ms = static_cast<double>(h2.ts - h1.ts);
-    double dt = dt_ms / 1000.0;
-    double dt_sq = dt * dt;
-
-    if (dt_sq < 1e-6)
-        return;
-
-    Eigen::Vector3f a_bow_m = (h2.bow - 2.0f * h1.bow + h0.bow) / dt_sq;
-    Eigen::Vector3f a_stern_m = (h2.stern - 2.0f * h1.stern + h0.stern) / dt_sq;
-
-    bX = a_bow_m.x() * 100.0f;
-    bY = a_bow_m.y() * 100.0f;
-    bZ = a_bow_m.z() * 100.0f;
-
-    sX = a_stern_m.x() * 100.0f;
-    sY = a_stern_m.y() * 100.0f;
-    sZ = a_stern_m.z() * 100.0f;
-}
-
 template<typename T>
 bool ConcreteDataOutputter::enqueueWithDropOld(LockFreeRingQueue<T>& queue, const T& item, size_t max_size, const std::string& queue_name, bool is_low_prio)
 {
@@ -305,31 +246,99 @@ void ConcreteDataOutputter::dbWorkerLoop() {
     LOG_INFO("DATA_OUTPUT", "[DB Worker] 入库线程退出");
 }
 
+// r.tx,ty,tz 平移；r.rx,ry,rz roll/pitch/yaw【弧度】
+Eigen::Affine3d create_6dof_transform(double tx, double ty, double tz,
+                                       double roll, double pitch, double yaw) {
+    Eigen::Affine3d transform = Eigen::Affine3d::Identity();
+
+    // 旋转顺序 Z(yaw) → Y(pitch) → X(roll) 船舶RPY
+    transform.rotate(Eigen::AngleAxisd(yaw,   Eigen::Vector3d::UnitZ()));
+    transform.rotate(Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()));
+    transform.rotate(Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX()));
+
+    // 设置平移 surge sway heave
+    transform.translation() << tx, ty, tz;
+
+    return transform;
+}
+
+void transform_one_point(const Eigen::Affine3d& T,
+                         double x_in, double y_in, double z_in,
+                         double& x_out, double& y_out, double& z_out) {
+    Eigen::Vector3d p_in(x_in, y_in, z_in);
+    Eigen::Vector3d p_out = T * p_in;
+
+    x_out = p_out(0);
+    y_out = p_out(1);
+    z_out = p_out(2);
+}
+
+std::string getSysTimeStr() {
+    auto now = std::chrono::system_clock::now();
+
+    // 取毫秒部分：自 epoch 起的毫秒数对 1000 取模，范围 0~999
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now.time_since_epoch()) % 1000;
+
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    struct tm tm_buf;
+    localtime_r(&t, &tm_buf);   // Linux/POSIX 参数顺序：(time_t*, tm*)
+
+    char buf[32];
+    // 先格式化到秒（注意用普通 ASCII 连字符 '-'）
+    size_t len = strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf);
+    // 再追加 3 位毫秒，%03d 自动补零，如 5ms -> ".005"
+    snprintf(buf + len, sizeof(buf) - len, ".%03d",
+             static_cast<int>(ms.count()));
+
+    return std::string(buf);
+}
+
+
 void ConcreteDataOutputter::solveWorkerLoop() {
     LOG_INFO("DATA_OUTPUT", "[Solve Worker] 船体六自由度计算线程启动");
+    // 船头点
+    double hx_pre = monitor_cfg_.header_virtual_center.ship_virt_cx;
+    double hy_pre = monitor_cfg_.header_virtual_center.ship_virt_cy;
+    double hz_pre = monitor_cfg_.header_virtual_center.ship_virt_cz;
+
+    double hx_now = 0.0;
+    double hy_now = 0.0;
+    double hz_now = 0.0;
+
+
+    // 船尾点
+    double ex_pre = monitor_cfg_.tail_virtual_center.ship_virt_cx;
+    double ey_pre = monitor_cfg_.tail_virtual_center.ship_virt_cy;
+    double ez_pre = monitor_cfg_.tail_virtual_center.ship_virt_cz;
+
+    double ex_now = 0.0;
+    double ey_now = 0.0;
+    double ez_now = 0.0;
+
     while (worker_running_) {
         try {
             SixDofResult r;
             if (solve_task_queue_.dequeue(r)) {
-                // 解算首尾坐标存入历史
-                calcShipBowSternPos(r);
 
                 // 计算加速度
                 float bX = 0, bY = 0, bZ = 0;
                 float sX = 0, sY = 0, sZ = 0;
-                getBowSternAcc(bX, bY, bZ, sX, sY, sZ);
 
                 // 组装MQTT数据包，投递到MQTT发送线程（高优先级，不标记低优）
                 MqttShipData mqtt_pkg;
                 mqtt_pkg.berth_id = monitor_cfg_.mqtt_cfg.berth_id;
                 mqtt_pkg.lidar_ip = r.lidar_ip;
 
+		// 江苏LNG没有进行校时，使用系统时间
+#if 0
                 std::time_t now_t = r.timestamp / 1000;
                 std::tm tm_now = *std::localtime(&now_t);
                 std::ostringstream time_ss;
                 time_ss << std::put_time(&tm_now, "%Y-%m-%d %H:%M:%S");
                 mqtt_pkg.time_str = time_ss.str();
-
+#endif
+		mqtt_pkg.time_str = getSysTimeStr();
                 mqtt_pkg.surge = r.tx;
                 mqtt_pkg.sway = r.ty;
                 mqtt_pkg.heave = r.tz;
@@ -337,12 +346,26 @@ void ConcreteDataOutputter::solveWorkerLoop() {
                 mqtt_pkg.pitch = r.ry;
                 mqtt_pkg.yaw = r.rz;
 
-                mqtt_pkg.bX = bX;
-                mqtt_pkg.bY = bY;
-                mqtt_pkg.bZ = bZ;
-                mqtt_pkg.sX = sX;
-                mqtt_pkg.sY = sY;
-                mqtt_pkg.sZ = sZ;
+		Eigen::Affine3d T = create_6dof_transform(r.tx, r.ty, r.tz, r.rx * M_PI / 180.0 , r.ry * M_PI / 180.0, r.rz * M_PI / 180.0);
+		// 船头指定点转换
+		transform_one_point(T, hx_pre, hy_pre, hz_pre, hx_now, hy_now, hz_now);
+		// 船尾指定点
+                transform_one_point(T, ex_pre, ey_pre, ez_pre, ex_now, ey_now, ez_now);
+
+                mqtt_pkg.bX = hx_now - hx_pre;
+                mqtt_pkg.bY = hy_now - hy_pre;
+                mqtt_pkg.bZ = hz_now - hz_pre;
+                mqtt_pkg.sX = ex_now - ex_pre;
+                mqtt_pkg.sY = ey_now - ey_pre;
+                mqtt_pkg.sZ = ez_now - ez_pre;
+
+		hx_pre = hx_now;
+                hy_pre = hy_now;
+                hz_pre = hz_now;
+
+		ex_pre = ex_now;
+                ey_pre = ey_now;
+                ez_pre = ez_now;
 
                 enqueueWithDropOld(mqtt_task_queue_, mqtt_pkg, QueueLimit::MQTT_DATA_MAX_QUEUE, "MQTT业务数据队列", false);
             } else {
@@ -377,7 +400,9 @@ void ConcreteDataOutputter::mqttWorkerLoop() {
                         );
                         std::string log_msg = "MQTT推送数据包: " + json;
                         LOG_INFO("DATA_OUTPUT", log_msg);
-                        mqtt_.publish(json, monitor_cfg_.mqtt_cfg.dev_status_topic);
+                        mqtt_.publish(json, monitor_cfg_.mqtt_cfg.default_topic);
+                    } else {
+                        LOG_WARN("DATA_OUTPUT", "[MQTT Worker] MQTT未连接，数据包丢弃");
                     }
                 } catch (...) {
                     SM::instance().reportError(ModuleType::OUTPUTTER, ErrorLevel::STATUS_WARNING, "MQTT业务数据组装/发送异常");
@@ -392,7 +417,7 @@ void ConcreteDataOutputter::mqttWorkerLoop() {
                 try {
                     if (mqtt_.isConnected()) {
                         std::string statusJson = mqtt_.buildDeviceStatusJson(err_msg.ip, err_msg.time_str, err_msg.err_code);
-                        LOG_INFO("DATA_OUTPUT", "MQTT推送错误数据包: {}", statusJson);
+                        LOG_INFO("DATA_OUTPUT", statusJson);
                         mqtt_.publish(statusJson, monitor_cfg_.mqtt_cfg.dev_status_topic);
                     }
                 } catch (...) {

@@ -1,0 +1,15 @@
+{
+    "sensor_cfg": {
+        "sensor_name": "ov_ox08b",
+        "sensor_width": "3840",
+        "sensor_height": "2160",
+        "config_table": "../config/sensor/table/ALG_MADE_0x808b21_9296_96717_6G_OX08B40_YUV422_3840_2160_MIPI_4LANES_30FPS_MFP0_SLAVE_CAPBOX_1_CH_V1_0.txt"
+    },
+
+    "deserdes_cfg": {
+        "channel_id": "0",
+        "des_mode": "1",
+        "camera_num": "1",
+        "data_type": "30"
+    }
+}

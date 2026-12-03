@@ -12,30 +12,46 @@ min_valid_ship_points: 150
 
 # 雷达A 完整6自由度外参，相对于码头坐标系的平移和旋转（单位：米和度）
 lidar_a:
-  trans: [3.0, 2.0, 7.2]
-  rotate_z_deg: -25   # 水平左右偏转
+  trans: [4.523947, -3.433462, -0.08741]
+  rotate_z_deg: 0.871803   # 水平左右偏转
   rotate_y_deg: 0.0   # 侧滚，支架无歪斜填0
-  rotate_x_deg: -8.0  # 俯仰向下8度（负值=镜头朝下）
+  rotate_x_deg: 0.0  # 俯仰向下8度（负值=镜头朝下）
 
 # 雷达B 完整6自由度外参，相对于码头坐标系的平移和旋转（单位：米和度）
 lidar_b:
-  trans: [-2.0, 2.5, 7.0]
-  rotate_z_deg: 15
+  trans: [-4.478518, -3.261041, -0.009265]
+  rotate_z_deg: -1.077365
   rotate_y_deg: 0.0
-  rotate_x_deg: -7.0
+  rotate_x_deg: 0.0
 
 
-# 基准融合点云自动更新间隔，单位：秒
-base_update_interval_min: 300.0
+# 基准融合点云自动更新间隔，单位：
+base_update_interval_min: 60
 
 # MQTT上报服务配置
 mqtt:
-  host: "192.168.0.31"
+  host: "192.168.0.17"
   port: 1883
   username: "rabbitMq"
   password: "huazhi2026"
-  default_topic: "/ship/data"
-  dev_status_topic: "/dev/status"
+  default_topic: "sync/data"
+  dev_status_topic: "sync/device/status"
   qos: 1
   reconnect_interval: 3
   berth_id: "2056304240267644930"
+
+# 船舶船体局部坐标系虚拟质心坐标（单位：米）
+ship_virtual_center:
+  cx: 12.5
+  cy: 0.0
+  cz: 1.8
+# 船舶坐标系船头虚拟质心坐标（单位：米）
+ship_virtual_center_header:
+  cx: 12.5
+  cy: 0.0
+  cz: 1.8
+# 船舶坐标系船尾虚拟质心坐标（单位：米）
+ship_virtual_center_tail:
+  cx: 12.5
+  cy: 0.0
+  cz: 1.8

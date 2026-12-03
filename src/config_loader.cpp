@@ -45,6 +45,34 @@ bool loadLidarConfigs(const std::string& configPath, AllLidarConfigs& outConfigs
             std::cerr << "Warning: lidarB config not found in YAML!" << std::endl;
         }
 
+        // 解析 camA
+        if (config["camA"].IsDefined())
+        {
+            outConfigs.camA.name     = config["camA"]["name"].as<std::string>("Unknown");
+            outConfigs.camA.dev_ip   = config["camA"]["dev_ip"].as<std::string>("0.0.0.0");
+            outConfigs.camA.local_ip = config["camA"]["local_ip"].as<std::string>("0.0.0.0");
+            outConfigs.camA.dev_port = config["camA"]["dev_port"].as<int>(0);
+            outConfigs.camA.data_port= config["camA"]["data_port"].as<int>(0);
+        }
+        else
+        {
+            std::cerr << "Warning: camA config not found in YAML!" << std::endl;
+        }
+
+        // 解析 camB
+        if (config["camB"].IsDefined())
+        {
+            outConfigs.camB.name     = config["camB"]["name"].as<std::string>("Unknown");
+            outConfigs.camB.dev_ip   = config["camB"]["dev_ip"].as<std::string>("0.0.0.0");
+            outConfigs.camB.local_ip = config["camB"]["local_ip"].as<std::string>("0.0.0.0");
+            outConfigs.camB.dev_port = config["camB"]["dev_port"].as<int>(0);
+            outConfigs.camB.data_port= config["camB"]["data_port"].as<int>(0);
+        }
+        else
+        {
+            std::cerr << "Warning: camB config not found in YAML!" << std::endl;
+        }
+
         return true;
     }
     catch (const std::exception& e)
@@ -171,6 +199,31 @@ bool loadMonitorConfig(const std::string& yaml_path, RadarGlobalConfig& outConfi
             outConfig.mqtt_cfg.reconnect_interval = mqtt_node["reconnect_interval"].as<int>();
             outConfig.mqtt_cfg.berth_id = mqtt_node["berth_id"].as<std::string>();
         }
+
+        if (root["ship_virtual_center"].IsDefined())
+        {
+            YAML::Node center_node = root["ship_virtual_center"];
+            outConfig.ship_virtual_center.ship_virt_cx = center_node["cx"].as<float>();
+            outConfig.ship_virtual_center.ship_virt_cy = center_node["cy"].as<float>();
+            outConfig.ship_virtual_center.ship_virt_cz = center_node["cz"].as<float>();
+        }
+
+	if (root["ship_virtual_center_header"].IsDefined())
+        {
+            YAML::Node center_node = root["ship_virtual_center_header"];
+            outConfig.header_virtual_center.ship_virt_cx = center_node["cx"].as<float>();
+            outConfig.header_virtual_center.ship_virt_cy = center_node["cy"].as<float>();
+            outConfig.header_virtual_center.ship_virt_cz = center_node["cz"].as<float>();
+        }
+
+	if (root["ship_virtual_center_tail"].IsDefined())
+        {
+            YAML::Node center_node = root["ship_virtual_center_tail"];
+            outConfig.tail_virtual_center.ship_virt_cx = center_node["cx"].as<float>();
+            outConfig.tail_virtual_center.ship_virt_cy = center_node["cy"].as<float>();
+            outConfig.tail_virtual_center.ship_virt_cz = center_node["cz"].as<float>();
+        }
+
     }
     catch (std::exception& e)
     {
@@ -185,9 +238,9 @@ Eigen::Affine3f buildLidarTransform(const RadarExtrinsic& ext) {
     Eigen::Affine3f trans = Eigen::Affine3f::Identity();
     trans.translation() = ext.trans;
 
-    float rad_z = ext.rotate_z_deg * M_PI / 180.f;
-    float rad_y = ext.rotate_y_deg * M_PI / 180.f;
-    float rad_x = ext.rotate_x_deg * M_PI / 180.f;
+    float rad_z = ext.rotate_z_deg;
+    float rad_y = ext.rotate_y_deg;
+    float rad_x = ext.rotate_x_deg;
 
     trans.rotate(Eigen::AngleAxisf(rad_z, Eigen::Vector3f::UnitZ()));
     trans.rotate(Eigen::AngleAxisf(rad_y, Eigen::Vector3f::UnitY()));

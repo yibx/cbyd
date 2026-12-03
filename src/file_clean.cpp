@@ -59,7 +59,7 @@ void CleanOldPcdLinux(const std::string& dir, int keep_sec)
             }
             else
             {
-                LOG_WARN("CLEAN", "[CLEAN] delete fail: {}, err: {}", dir, strerror(errno));
+                LOG_WARN("CLEAN", "[CLEAN] delete fail: {}, err: {}", full_path, strerror(errno));
             }
         }
     }
@@ -69,11 +69,27 @@ void CleanOldPcdLinux(const std::string& dir, int keep_sec)
 
 bool MakeDirLinux(const std::string& path)
 {
+    size_t pos = 0;
+    std::string tempPath;
+    // 遍历路径，逐级创建
+    while ((pos = path.find('/', pos)) != std::string::npos)
+    {
+        tempPath = path.substr(0, pos++);
+        if(tempPath.empty()) continue; // 跳过开头 /
+        if (mkdir(tempPath.c_str(), 0755) == 0)
+            continue;
+        if (errno == EEXIST)
+            continue;
+        // 其他错误
+        LOG_WARN("DIR", "create fail: {}, err: {}", tempPath, strerror(errno));
+        return false;
+    }
+    // 创建最后一级目录
     if (mkdir(path.c_str(), 0755) == 0)
         return true;
-    // 目录已存在不算错误
     if (errno == EEXIST)
         return true;
+
     LOG_WARN("DIR", "create fail: {}, err: {}", path, strerror(errno));
     return false;
 }

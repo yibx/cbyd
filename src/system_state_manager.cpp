@@ -23,7 +23,8 @@ void SystemStateManager::reportError(ModuleType module, ErrorLevel level, const 
     err.level = level;
     err.message = msg;
     err.timestamp = getCurrentTimestampMs();
-    err.need_push = (level != ErrorLevel::STATUS_OK);
+    //err.need_push = (level != ErrorLevel::STATUS_OK);
+    err.need_push = true;
 
     last_error_ = err;
     has_error_ = (level >= ErrorLevel::STATUS_WARNING);

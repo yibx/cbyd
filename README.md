@@ -1,3 +1,100 @@
+## ntp校时
+
+### rk3588开发版
+```bash
+# 设置时区
+sudo timedatectl set-timezone Asia/Shanghai
+timedatectl
+# 设置systemd-timesyncd配置
+sudo vim /etc/systemd/timesyncd.conf
+sudo systemctl restart systemd-timesyncd
+sudo timedatectl set-ntp true
+# 查看日志
+journalctl -u systemd-timesyncd -f
+# 验证是否连通
+nc -zv 192.168.1.100 123 -u
+```
+
+```bash
+#timesyncd.conf
+[Time]
+NTP=192.168.1.102
+#FallbackNTP=ntp.ubuntu.com
+#RootDistanceMaxSec=5
+PollIntervalMinSec=16
+PollIntervalMaxSec=128
+#ConnectionRetrySec=30
+#SaveIntervalSec=60
+```
+
+
+### 麒麟服务器
+
+```bash
+# 开启端口
+sudo ufw allow proto udp from 192.168.1.0/24 to any port 123
+# 修改配置
+sudo vim /etc/chrony/chrony.conf
+systemctl restart chronyd
+# 查看状态
+chronyc tracking
+chronyc clients
+sudo tcpdump -nn udp port 123
+```
+
+```bash
+# Welcome to the chrony configuration file. See chrony.conf(5) for more
+# information about usuable directives.
+
+# This will use (up to):
+# - 4 sources from ntp.ubuntu.com which some are ipv6 enabled
+# - 2 sources from 2.ubuntu.pool.ntp.org which is ipv6 enabled as well
+# - 1 source from [01].ubuntu.pool.ntp.org each (ipv4 only atm)
+# This means by default, up to 6 dual-stack and up to 2 additional IPv4-only
+# sources will be used.
+# At the same time it retains some protection against one of the entries being
+# down (compare to just using one of the lines). See (LP: #1754358) for the
+# discussion.
+#
+# About using servers from the NTP Pool Project in general see (LP: #104525).
+# Approved by Ubuntu Technical Board on 2011-02-08.
+# See http://www.pool.ntp.org/join.html for more information.
+#pool cn.pool.ntp.org iburst maxsources 4
+#pool 0.cn.pool.ntp.org iburst maxsources 1
+#pool 1.cn.pool.ntp.org iburst maxsources 1
+#pool 2.cn.pool.ntp.org iburst maxsources 2
+#include /etc/chrony/chrony.conf.d/*.conf
+#
+local stratum 8
+
+allow 192.168.1.0/24
+
+# This directive specify the location of the file containing ID/key pairs for
+# NTP authentication.
+keyfile /etc/chrony/chrony.keys
+
+# This directive specify the file into which chronyd will store the rate
+# information.
+driftfile /var/lib/chrony/chrony.drift
+
+# Uncomment the following line to turn logging on.
+#log tracking measurements statistics
+
+# Log files location.
+logdir /var/log/chrony
+
+# Stop bad estimates upsetting machine clock.
+maxupdateskew 100.0
+
+# This directive enables kernel synchronisation (every 11 minutes) of the
+# real-time clock. Note that it can’t be used along with the 'rtcfile' directive.
+rtcsync
+
+# Step the system clock instead of slewing it if the adjustment is larger than
+# one second, but only in the first three clock updates.
+makestep 1 3
+
+```
 
 ## 源码编译
 
@@ -35,11 +132,109 @@ add_library(flann SHARED empty.cpp)
 
 mkdir build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release -DYAML_BUILD_SHARED_LIBS=ON
+make -j4
 
 ### libhv
 
-./configure --with-mqtt --with-openssl && make clean && make
+./configure --with-mqtt --with-openssl && make clean && make -j4
 
+存在bug
+
+如果链接mqtt失败，tcp一直处在CLOSED状态，导致 too many files的问题
+
+修复1：创建 socket 时添加 SO_LINGER 强制释放
+修改 mqtt_client_connect 函数末尾：
+```c
+#include <sys/socket.h>
+int mqtt_client_connect(mqtt_client_t* cli, const char* host, int port, int ssl) {
+    if (!cli) return -1;
+    hv_strncpy(cli->host, host, sizeof(cli->host));
+    cli->port = port;
+    cli->ssl = ssl;
+    hio_t* io = hio_create_socket(cli->loop, host, port, HIO_TYPE_TCP, HIO_CLIENT_SIDE);
+    if (io == NULL) return ERR_SOCKET;
+
+    // ==========新增SO_LINGER配置==========
+    int fd = hio_fd(io);
+    struct linger ling;
+    ling.l_onoff = 1;
+    ling.l_linger = 2; // 2秒内未完成挥手，内核强制销毁socket
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &ling, sizeof(ling));
+    // ====================================
+
+    if (ssl) {
+        if (cli->ssl_ctx) {
+            hio_set_ssl_ctx(io, cli->ssl_ctx);
+        }
+        hio_enable_ssl(io);
+    }
+    cli->io = io;
+    hevent_set_userdata(io, cli);
+    hio_setcb_connect(io, on_connect);
+    hio_setcb_close(io, on_close);
+    if (cli->connect_timeout > 0) {
+        cli->timer = htimer_add(cli->loop, connect_timeout_cb, cli->connect_timeout, 1);
+        hevent_set_userdata(cli->timer, cli);
+    }
+    return hio_connect(io);
+}
+```
+修复 2：mqtt_client_free 释放残留 io
+```c
+void mqtt_client_free(mqtt_client_t* cli) {
+    if (!cli) return;
+    // 新增：关闭残留socket
+    if (cli->io) {
+        hio_close(cli->io);
+        cli->io = NULL;
+    }
+    if (cli->timer) {
+        htimer_del(cli->timer);
+        cli->timer = NULL;
+    }
+    hmutex_destroy(&cli->mutex_);
+    if (cli->ssl_ctx && cli->alloced_ssl_ctx) {
+        hssl_ctx_free(cli->ssl_ctx);
+        cli->ssl_ctx = NULL;
+    }
+    HV_FREE(cli->reconn_setting);
+    HV_FREE(cli->will);
+    HV_FREE(cli);
+}
+```
+修复 3：mqtt_client_disconnect 等待发送完成再 close（异步优化）
+
+若需要彻底解决时序问题，可将 hio_close 挪到 write 完成回调，临时缓解可调整顺序，优先保证 DISCONNECT 发出。
+
+修复 4：可选：添加 TCP Keepalive（减少异常断连频次）
+在 SO_LINGER 代码下方追加：
+```c
+int keepalive = 1;
+setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(int));
+int ka_idle = 60;
+int ka_intv = 10;
+int ka_cnt = 3;
+setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &ka_idle, sizeof(int));
+setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &ka_intv, sizeof(int));
+setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof(int));
+```
+使用 ss -s 观测到 closed 持续上涨的直接元凶：创建 socket 无SO_LINGER、关闭仅close不shutdown，Broker 无法完成四次挥手，socket 永久滞留内核；  
+上层 C++ 代码无论怎么优化线程、析构、重连逻辑，都绕不开本文件底层 socket 生命周期缺陷；  
+做完上面两处核心修复，重新编译 libhv，再编译你的业务程序，ss -s中 closed 数值将不再单向持续上涨。  
+
+### srt编译
+```bash
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=./install
+make -j4
+```
+
+### openssl
+```
+./config
+make -j4
+make install
+```
 ### cbyd
 
 1、代码结构

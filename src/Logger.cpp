@@ -167,6 +167,7 @@ void IndustrialLogger::Shutdown()
 
 std::string IndustrialLogger::GetShortFileName(const char* fullPath)
 {
+    Flush();
     std::string path(fullPath);
     size_t pos = path.find_last_of("/\\");
     if (pos != std::string::npos)

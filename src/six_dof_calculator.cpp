@@ -44,8 +44,11 @@ using FPFHSignature = pcl::FPFHSignature33;
 // 输入旋转矩阵 R，输出 欧拉角 (rad)
 void getEulerAngles(const Eigen::Matrix3f& R, float& roll, float& pitch, float& yaw)
 {
+    std::cout << "R_M:" << R  << std::endl;
     roll = atan2(R(2, 1), R(2, 2));    // 横摇
     pitch = asin(-R(2, 0));           // 纵摇
+    if (pitch > 1.0f) pitch = 1.0f;
+    if (pitch < -1.0f) pitch = -1.0f;
     yaw = atan2(R(0, 1), R(0, 0));     // 偏航（最重要）
 }
 
@@ -286,7 +289,7 @@ Eigen::Matrix4f coarseRegistration(PointCloudT::Ptr& src, PointCloudT::Ptr& dst,
     ndt.align(*output, init_guess);
 
     float score = ndt.getFitnessScore();
-    //std::cout << "NDT 分数: " << score << std::endl;
+    std::cout << "NDT 分数: " << score << std::endl;
 
     // 配准失败，使用质心平移兜底
     if (!ndt.hasConverged() || score > ndt_param.fit_thresh)
@@ -298,10 +301,25 @@ Eigen::Matrix4f coarseRegistration(PointCloudT::Ptr& src, PointCloudT::Ptr& dst,
         T(0, 3) = c2[0] - c1[0];
         T(1, 3) = c2[1] - c1[1];
         T(2, 3) = c2[2] - c1[2];
+	LOG_DEBUG("SIX_DOF_CALCULATOR", "ndt error");
         return T;
     }
 
-    return ndt.getFinalTransformation();
+    Eigen::Matrix4f result = ndt.getFinalTransformation();
+    if (result.array().isNaN().any() || result.array().isInf().any()) {
+        std::string err_msg = "ndt is Nan，保持上一帧结果";
+        LOG_DEBUG("SIX_DOF_CALCULATOR", err_msg);
+	Eigen::Vector4f c1, c2;
+        pcl::compute3DCentroid(*src_down, c1);
+        pcl::compute3DCentroid(*dst_down, c2);
+        Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+        T(0, 3) = c2[0] - c1[0];
+        T(1, 3) = c2[1] - c1[1];
+        T(2, 3) = c2[2] - c1[2];
+        return T;
+    }
+
+    return result;
 }
 
 Eigen::Matrix4f fineRegistrationGICP(PointCloudT::Ptr& src, PointCloudT::Ptr& dst,
@@ -341,7 +359,7 @@ Eigen::Matrix4f fineRegistrationGICP(PointCloudT::Ptr& src, PointCloudT::Ptr& ds
     float fitness = gicp.getFitnessScore(gicp_param.score_radius);
     bool converged = gicp.hasConverged();
 
-    //std::cout << "GICP 收敛: " << converged << " 分数: " << fitness << std::endl;
+    std::cout << "GICP 收敛: " << converged << " 分数: " << fitness << std::endl;
 
     // 配准不佳，保留上一帧姿态
     if (!converged || fitness > gicp_param.fit_thresh) {
@@ -350,7 +368,14 @@ Eigen::Matrix4f fineRegistrationGICP(PointCloudT::Ptr& src, PointCloudT::Ptr& ds
         return init_trans;
     }
 
-    return gicp.getFinalTransformation();
+    Eigen::Matrix4f result = gicp.getFinalTransformation();
+    if (result.array().isNaN().any() || result.array().isInf().any()) {
+    	std::string err_msg = "位姿解算失败 is Nan，保持上一帧结果";
+        LOG_DEBUG("SIX_DOF_CALCULATOR", err_msg);
+        return init_trans;
+    }
+
+    return result;
 }
 
 
@@ -403,9 +428,8 @@ SixDofResult SixDofCalculator::calculateSixDof(const FusedPointCloud& c) {
 
     // 计算间隔阈值 分钟转毫秒
     const double interval_min = monitor_cfg_.base_update_interval_min;
-    const auto interval_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::minutes((long long)interval_min)
-    );
+    long long interval_ms = static_cast<long long>(interval_min * 60.0 * 1000.0);
+    const auto interval_dur = std::chrono::milliseconds(interval_ms);
     auto now_tp = std::chrono::steady_clock::now();
 
     std::lock_guard<std::mutex> lock(base_mtx_);
@@ -420,6 +444,8 @@ SixDofResult SixDofCalculator::calculateSixDof(const FusedPointCloud& c) {
     {
         // 判断是否超过设定分钟
         auto delta = now_tp - last_base_update_tp_;
+	long long delta_ms = std::chrono::duration_cast<std::chrono::milliseconds>(delta).count();
+	std::cout << "delta ms:" << delta_ms << std::endl;
         if (delta >= interval_dur)
         {
             need_update_base = true;
@@ -471,8 +497,6 @@ SixDofResult SixDofCalculator::calculateSixDof(const FusedPointCloud& c) {
     PointCloudT::Ptr src = c.cloud;
     PointCloudT::Ptr dst = fuse_pc_base_.cloud;
 
-    //std::cout << "src size:" << src->size()  << std::endl;
-
     if (src->empty() || dst->empty()) {
         return r;
     }
@@ -481,43 +505,34 @@ SixDofResult SixDofCalculator::calculateSixDof(const FusedPointCloud& c) {
     Eigen::Matrix4f coarse_T = coarseRegistration(src, dst, regCfg_).cast<float>();
     Eigen::Matrix4f fine_T_local = fineRegistrationGICP(src, dst, coarse_T, regCfg_).cast<float>();
 
-    // 局部变换仿射容器：当前雷达下船舶相对运动变换
-    Eigen::Affine3f T_local;
-    T_local.matrix() = fine_T_local;
-
-    Eigen::Affine3f T_ship_dock;
-    Eigen::Affine3f T_A2dock_inv = T_A2dock_.inverse();
-    Eigen::Affine3f T_B2dock_inv = T_B2dock_.inverse();
-
-    if (c.lidar_id == "B") {
-        // B雷达：直接相似变换，无需中转A
-        T_ship_dock = T_B2dock_ * T_local * T_B2dock_inv;
-    } else if (c.lidar_id == "A") {
-        // A雷达标准相似变换
-        T_ship_dock = T_A2dock_ * T_local * T_A2dock_inv;
-    } else {
-        std::string err_msg = "未知雷达ID: " + c.lidar_id;
-        LOG_ERROR("SIX_DOF_CALCULATOR", err_msg);
-        return r;
-    }
+    std::cout <<  ", fine_T_local:" << fine_T_local  << std::endl;
 
     // 提取码头坐标系下旋转、平移
-    Eigen::Matrix3f R_ship = T_ship_dock.rotation().cast<float>();
-    Eigen::Vector3f t_ship = T_ship_dock.translation().cast<float>();
+    Eigen::Matrix3f R_ship = fine_T_local.block<3,3>(0,0);
+    Eigen::Vector3f t_ship = fine_T_local.block<3,1>(0,3);
+    std::cout << "R_ship:" << R_ship  << std::endl;
 
+    std::stringstream ss;
+    ss.precision(6);
+    ss << "R_ship = [" << R_ship(0,0) << ","  << R_ship(0,1) << ","  << R_ship(0,2) << ";" << R_ship(1,0) << ","  << R_ship(1,1) << ","  << R_ship(1,2) << ";" << R_ship(2,0) << ","  << R_ship(2,1) << ","  << R_ship(2,2) << "]";
+    std::string r_ship_log = ss.str();
+    LOG_INFO("SIX_DOF_CALCULATOR", r_ship_log);
     // 分解XYZ欧拉角（码头全局坐标系船舶姿态）
     float roll, pitch, yaw;
     getEulerAngles(R_ship, roll, pitch, yaw);
+    if (std::isnan(roll) || std::isnan(pitch) || std::isnan(yaw)) {
+    	return r;
+    }
 
-    // 填充结果：tx/ty/tz 码头坐标系厘米，rx/ry/rz 欧拉角（rad），confidence 简单置信度
+    // 填充结果
     r.lidar_ip = c.lidar_ip;
     r.lidar_id = c.lidar_id;
     r.rx = roll;
     r.ry = pitch;
     r.rz = yaw;
-    r.tx = t_ship.x() * 100; // m 转 cm
-    r.ty = t_ship.y() * 100;
-    r.tz = t_ship.z() * 100;
+    r.tx = t_ship.x();
+    r.ty = t_ship.y();
+    r.tz = t_ship.z();
     r.confidence = 0.95f;
     r.ship_length = base_max_x_body_ - base_min_x_body_;
 
@@ -552,7 +567,6 @@ SixDofResult SixDofCalculator::calculateSixDof(const FusedPointCloud& c) {
             fusion_csv_.flush(); // 强制落盘，防止丢失
         }
     }
-
-              
+          
     return r;
 }

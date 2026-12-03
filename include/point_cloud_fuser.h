@@ -47,8 +47,8 @@ private:
 
     RadarGlobalConfig fuse_cfg_;
     AllLidarConfigs lidarCfg_;
-    Eigen::Affine3f T_A2B_;
-    Eigen::Affine3f T_B2A_;
+    Eigen::Affine3f T_A2dock_;
+    Eigen::Affine3f T_B2dock_;
 };
 
 #endif

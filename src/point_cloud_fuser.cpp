@@ -9,8 +9,8 @@ using SM = SystemStateManager;
 using namespace std;
 using namespace std::chrono;
 
-#define MATCH_NS 500 // 匹配时间差阈值，单位纳秒
-#define MAX_CACHE_FRAME 30 // 缓存最大帧数
+#define MATCH_NS 300000000 // 匹配时间差阈值，单位纳秒
+#define MAX_CACHE_FRAME 5  // 缓存最大帧数
 #define FRAME_TIMEOUT_NS 2000 // 帧超时阈值，超过该时差强制丢弃旧帧
 #define FRAME_CACHE 2 // 缓存1s帧数的
 #define ENTER_FUSE_TIMEOUT 5 // 融合点云进入队列的超时时间（毫秒）
@@ -40,13 +40,14 @@ void PointCloudFuser::start() {
     }
 
     // 获取雷达A到码头坐标系的变换矩阵
-    Eigen::Affine3f T_A2dock_ = getLidarATrans(fuse_cfg_.lidarA);
-    // 获取雷达B到码头坐标系的变换矩阵
-    Eigen::Affine3f T_B2dock_ = getLidarBTrans(fuse_cfg_.lidarB);
-    T_B2A_ = T_A2dock_.inverse() * T_B2dock_;
-    // 用不到，暂时保留
-    T_A2B_ = T_B2A_.inverse();
+    T_A2dock_ = getLidarATrans(fuse_cfg_.lidarA);
 
+    std::cout << "T_A2dock:" << T_A2dock_.matrix()  << std::endl;
+
+    // 获取雷达B到码头坐标系的变换矩阵
+    T_B2dock_ = getLidarBTrans(fuse_cfg_.lidarB);
+
+    std::cout << "T_B2dock:" << T_B2dock_.matrix()  << std::endl;
 
     thread_ = std::thread(&PointCloudFuser::fuseLoop, this);
 }
@@ -86,10 +87,14 @@ void PointCloudFuser::fuseLoop() {
             }
         }
 
-        if ((cacheA_.size() <= FRAME_CACHE) || (cacheB_.size() <= FRAME_CACHE)) {
+	//std::cout << "accept lidar data"  << std::endl;
+	// 只有两个雷达中有一个正常就继续运动
+        if ((cacheA_.size() <= FRAME_CACHE) && (cacheB_.size() <= FRAME_CACHE)) {
             this_thread::sleep_for(milliseconds(5));
             continue;
         }
+
+	//std::cout << "matched lidar data"  << std::endl;
 
         bool matched = false;
         while (!cacheA_.empty() && !cacheB_.empty())
@@ -101,11 +106,11 @@ void PointCloudFuser::fuseLoop() {
                 ? (a.timestamp - b.timestamp)
                 : (b.timestamp - a.timestamp);
 
+	    //std::cout << "a.timestamp:" << a.timestamp << ", b.timestamp:" << b.timestamp  << std::endl;
             // 匹配成功：融合
             if (diff_ns < MATCH_NS)
             {
                 matched = true;
-                //cout << "[融合] 帧间差值: " << diff_ns << endl;
                 // 融合点云
                 FusedPointCloud fused = fuse(a, b);
 
@@ -127,8 +132,8 @@ void PointCloudFuser::fuseLoop() {
                 cacheB_.erase(cacheB_.begin());
             }   else if (a.timestamp < b.timestamp) {
                 cacheA_.erase(cacheA_.begin());
-                err_msg = "雷达A数据超时，丢弃旧帧";
-                LOG_WARN("FUSE", err_msg);
+                //err_msg = "雷达A数据超时，丢弃旧帧";
+                //LOG_WARN("FUSE", err_msg);
                 SM::instance().reportError(
                     ModuleType::FUSER,
                     ErrorLevel::STATUS_WARNING,
@@ -136,8 +141,8 @@ void PointCloudFuser::fuseLoop() {
                 );
             }   else {
                 cacheB_.erase(cacheB_.begin());
-                err_msg = "雷达B数据超时，丢弃旧帧";
-                LOG_WARN("FUSE", err_msg);
+                //err_msg = "雷达B数据超时，丢弃旧帧";
+                //LOG_WARN("FUSE", err_msg);
                 SM::instance().reportError(
                     ModuleType::FUSER,
                     ErrorLevel::STATUS_WARNING,
@@ -146,51 +151,58 @@ void PointCloudFuser::fuseLoop() {
             }
         }
 
+	//std::cout << "matched lidar A  data"  << std::endl;
+
         // ======================================================
         // 只有A有数据：直接输出A（深拷贝）
         // ======================================================
         if (!matched && cacheB_.empty() && !cacheA_.empty()) {
-            matched = true;
-            auto& a = cacheA_[0];
-            FusedPointCloud fused;
-            fused.lidar_ip = a.lidar_ip;
-            fused.lidar_id = a.lidar_id; 
-            fused.timestamp = a.timestamp;
-            fused.cloud.reset(new PointCloudT(*a.cloud)); // 深拷贝
-            fused.valid_points = fused.cloud->size();
+	    matched = true;
+    	    auto& a = cacheA_[0];
+    	    FusedPointCloud fused;
+    	    fused.lidar_ip = a.lidar_ip;
+    	    fused.lidar_id = a.lidar_id;
+    	    fused.timestamp = a.timestamp;
+    	    fused.cloud.reset(new PointCloudT);
+    	    // A点云转换到码头坐标系
+    	    pcl::transformPointCloud(*a.cloud, *fused.cloud, T_A2dock_);
+    	    fused.valid_points = fused.cloud->size();
 
-            while (!queueOut_->enqueue(fused) && is_running_) {
-                this_thread::sleep_for(milliseconds(ENTER_FUSE_TIMEOUT));
-            }
+	    //std::cout << "lidar A  data enqueue"  << std::endl;
 
-            cacheA_.erase(cacheA_.begin());
+    	    while (!queueOut_->enqueue(fused) && is_running_) {
+        	  this_thread::sleep_for(milliseconds(ENTER_FUSE_TIMEOUT));
+    	    }
+    	    cacheA_.erase(cacheA_.begin());
+
         }
 
         // ======================================================
         // 只有B有数据：直接输出B（深拷贝）
         // ======================================================
         if (!matched && cacheA_.empty() && !cacheB_.empty()) {
-            matched = true;
-            auto& b = cacheB_[0];
-            FusedPointCloud fused;
-            fused.lidar_ip = b.lidar_ip;
-            fused.lidar_id = b.lidar_id; 
-            fused.timestamp = b.timestamp;
-            fused.cloud.reset(new PointCloudT(*b.cloud)); // 深拷贝
-            fused.valid_points = fused.cloud->size();
+	    matched = true;
+    	    auto& b = cacheB_[0];
+    	    FusedPointCloud fused;
+    	    fused.lidar_ip = b.lidar_ip;
+    	    fused.lidar_id = b.lidar_id;
+    	    fused.timestamp = b.timestamp;
+    	    fused.cloud.reset(new PointCloudT);
+    	    // B点云转换到码头坐标系
+    	    pcl::transformPointCloud(*b.cloud, *fused.cloud, T_B2dock_);
+    	    fused.valid_points = fused.cloud->size();
 
-            while (!queueOut_->enqueue(fused) && is_running_) {
-                this_thread::sleep_for(milliseconds(ENTER_FUSE_TIMEOUT));
-            }
-
-            cacheB_.erase(cacheB_.begin());
+    	    while (!queueOut_->enqueue(fused) && is_running_) {
+        	this_thread::sleep_for(milliseconds(ENTER_FUSE_TIMEOUT));
+    	    }
+    	    cacheB_.erase(cacheB_.begin());
         }
 
         this_thread::sleep_for(milliseconds(2));
     }
 }
 
-// 双雷达点云融合函数：B转换至A坐标系
+// 双雷达点云融合函数：A、B均转换至码头坐标系后融合
 FusedPointCloud PointCloudFuser::fuse(const RawPointCloud& lidarA,
                                 const RawPointCloud& lidarB) {
     FusedPointCloud fused_res;
@@ -198,26 +210,28 @@ FusedPointCloud PointCloudFuser::fuse(const RawPointCloud& lidarA,
     fused_res.timestamp = std::max(lidarA.timestamp, lidarB.timestamp);
     fused_res.cloud.reset(new PointCloudT);
 
-    // 雷达A原始点云直接并入融合结果
-    *fused_res.cloud += *lidarA.cloud;
+    // 1. 雷达A点云 → 码头坐标系
+    PointCloudT::Ptr a_aligned_dock(new PointCloudT);
+    pcl::transformPointCloud(*lidarA.cloud, *a_aligned_dock, T_A2dock_);
+    *fused_res.cloud += *a_aligned_dock;
 
-    // 雷达B点云变换到A雷达坐标系
-    PointCloudT::Ptr b_aligned_cloud(new PointCloudT);
-    pcl::transformPointCloud(*lidarB.cloud, *b_aligned_cloud, T_B2A_);
-    *fused_res.cloud += *b_aligned_cloud;
+    // 2. 雷达B点云 → 码头坐标系
+    PointCloudT::Ptr b_aligned_dock(new PointCloudT);
+    pcl::transformPointCloud(*lidarB.cloud, *b_aligned_dock, T_B2dock_);
+    *fused_res.cloud += *b_aligned_dock;
 
     // 有效总点数
     fused_res.valid_points = fused_res.cloud->size();
     fused_res.lidar_id = lidarA.lidar_id;
     fused_res.lidar_ip = lidarA.lidar_ip + std::string(",") + lidarB.lidar_ip;
-
+#if 0
     if (lidarCfg_.debug_save) {
         const std::string pcd_dir = "./pcd_debug";
         std::string pcd_name = pcd_dir + "/lidar_fuse_frame_" + std::to_string(fused_res.timestamp) + ".pcd";
         pcl::io::savePCDFileBinary(pcd_name, *fused_res.cloud);
-        std::string log_msg = "Save fused frame to: " + pcd_name;
+        std::string log_msg = "Save fused frame( dock coord ) to: " + pcd_name;
         LOG_INFO("FUSE", log_msg);
     }
-
+#endif
     return fused_res;
 }

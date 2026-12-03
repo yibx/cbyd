@@ -10,7 +10,8 @@
 #include <chrono>
 #include <functional>
 #include <memory>
-#include <thread>   // 新增：线程头文件
+#include <thread>
+#include <random>
 
 // MQTT 配置结构体
 struct MqttConfig {
@@ -41,10 +42,10 @@ public:
     int publish(const std::string& payload, const std::string& topic = "");
 
     std::string buildJson(const std::string berthId, const std::string& deviceIp, const std::string& timestamp,
-		float shipSway, float shipSurge, float shipHeave,
-		float shipRoll, float shipPitch, float shipYaw,
-		float bowX, float bowY, float bowZ,
-		float sternX, float sternY, float sternZ);
+        float shipSway, float shipSurge, float shipHeave,
+        float shipRoll, float shipPitch, float shipYaw,
+        float bowX, float bowY, float bowZ,
+        float sternX, float sternY, float sternZ);
 
     std::string buildDeviceStatusJson(const std::string& deviceIp,
                                       const std::string& timestamp,
@@ -59,7 +60,7 @@ private:
     void reconnect();
     std::string generateClientId();
 
-    // 新增：MQTT 事件循环线程函数
+    // MQTT 事件循环线程函数
     void mqttWorkThread();
 
 private:
@@ -72,9 +73,12 @@ private:
     std::atomic<bool> thread_exit_    {false}; // 线程退出标记
     std::atomic<int>  reconnect_attempts_ {0};
 
-    std::thread mqtt_thread_;  // 新增：独立工作线程
-
+    std::thread mqtt_thread_;  // 独立工作线程
     ConnectionStatusCallback conn_callback_;
 };
+
+// 全局工具函数声明
+static double keep2(float val);
+static std::string formatFloat(float value, int precision = 3);
 
 #endif // INDUSTRIAL_MQTT_CLIENT_H

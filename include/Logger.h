@@ -30,7 +30,7 @@ public:
     void Shutdown();
 
     std::shared_ptr<spdlog::logger> GetLogger() { return logger_; }
-    static std::string GetShortFileName(const char* fullPath);
+    std::string GetShortFileName(const char* fullPath);
 
     template<typename... Args>
     void LogTrace(const std::string& mod, const char* file, int line, const char* fmt, Args&&... args)
