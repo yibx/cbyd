@@ -17,6 +17,7 @@ GetLidarData_LS::GetLidarData_LS() {
 }
 
 GetLidarData_LS::~GetLidarData_LS() {
+	LidarStop();
 }
 
 void GetLidarData_LS::LidarRun() {

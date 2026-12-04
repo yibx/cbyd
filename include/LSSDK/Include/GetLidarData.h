@@ -40,6 +40,7 @@
 #include <iostream>
 #include <vector>
 #include <thread>
+#include <atomic>
 #include <queue>
 #include <mutex>
 #include <cmath>
@@ -130,7 +131,7 @@ class GetLidarData
 {
 public:
 	GetLidarData();
-	~GetLidarData();
+	virtual ~GetLidarData();
 
 	bool isFrameOK = false;
 	int isDormant = 0;                                                   //whether lidar is in low power mode or not, 0: normal mode, 1:low power mode
@@ -335,7 +336,7 @@ public:
 #pragma endregion 
 
 protected:
-	bool isQuit = false;																		//a mark that lidar quits
+	std::atomic<bool> isQuit{false};															//a mark that lidar quits
 	std::queue<unsigned char *> allDataValue;													//data cache queue
 	std::mutex m_mutex;																			//lock
 
@@ -374,6 +375,12 @@ protected:
 
 private:
 	std::shared_ptr<std::vector<MuchLidarData>> LidarPerFrameDatePer;
+	std::thread lidarRunThread_;
+	std::thread dataSockThread_;
+	std::thread devSockThread_;
+	std::thread sleepThread_;
+	std::mutex lifecycleMutex_;
+	bool lidarStarted_ = false;
 	bool isSendUDP = true;
 
 	int dataPort = 2368;															//data packet port

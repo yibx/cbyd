@@ -1,6 +1,7 @@
 #include "point_cloud_acquirer.h"
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <IncludeFile.h>
 #include <pcl/io/pcd_io.h>
@@ -76,6 +77,7 @@ PointCloudAcquirer::PointCloudAcquirer(
 {}
 
 void PointCloudAcquirer::start() {
+    if (is_running_) return;
     
     if (!loadLidarConfigs("../dev_config.yaml", lidarCfg_)){
         std::string err_msg = "配置加载失败，请检查dev_config.yaml文件";
@@ -89,9 +91,12 @@ void PointCloudAcquirer::start() {
     }
 
     // SRT库全局初始化（全局仅需一次，多实例共享底层srt库）
-    srt_startup();
+    if (srt_startup() < 0) {
+        LOG_ERROR("ACQUIRER", "SRT初始化失败");
+        return;
+    }
+    srt_initialized_ = true;
 
-    if (is_running_) return;
     is_running_ = true;
 
     thread_radar1_ = std::thread(&PointCloudAcquirer::acquireRadar1Loop, this);
@@ -109,6 +114,12 @@ void PointCloudAcquirer::stop() {
 
     //if (thread_camera1_.joinable()) thread_camera1_.join();
     //if (thread_camera2_.joinable()) thread_camera2_.join();
+    if (srt_initialized_) {
+        if (srt_cleanup() < 0) {
+            LOG_ERROR("ACQUIRER", "SRT清理失败");
+        }
+        srt_initialized_ = false;
+    }
 }
 
 // 读取PCD文件，成功返回点云智能指针，失败返回空指针
@@ -133,7 +144,7 @@ PointCloudT::Ptr loadPcdFile(const std::string& pcd_path) {
 void PointCloudAcquirer::acquireRadar1Loop() {
     std::string dev_info = "name:" + lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + ",dev_port:" + std::to_string(lidarCfg_.lidarA.dev_port) + ",data_port:" + std::to_string(lidarCfg_.lidarA.data_port) + ",local_ip:" + lidarCfg_.lidarA.local_ip;
     LOG_INFO("ACQUIRER", dev_info);
-    GetLidarData* LidarDataA = new GetLidarData_LS();
+    std::unique_ptr<GetLidarData> LidarDataA(new GetLidarData_LS());
     LidarDataA->setPortAndIP(lidarCfg_.lidarA.dev_port, lidarCfg_.lidarA.data_port, lidarCfg_.lidarA.local_ip);
     LidarDataA->LidarStart();
 
@@ -260,10 +271,7 @@ void PointCloudAcquirer::acquireRadar1Loop() {
     }
     std::string exit_msg = "雷达A线程退出，name:" + lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip;
     LOG_INFO("ACQUIRER", exit_msg);
-
-    if (LidarDataA) {
-    	delete LidarDataA;
-    }
+	LidarDataA->LidarStop();
 }
 
 // ------------------------------
@@ -281,7 +289,7 @@ void PointCloudAcquirer::acquireRadar2Loop() {
     std::string dev_info = ss.str();
 
     LOG_INFO("ACQUIRER", dev_info);
-    GetLidarData* LidarDataB = new GetLidarData_LS();
+    std::unique_ptr<GetLidarData> LidarDataB(new GetLidarData_LS());
     LidarDataB->setPortAndIP(lidarCfg_.lidarB.dev_port, lidarCfg_.lidarB.data_port, lidarCfg_.lidarB.local_ip);
     LidarDataB->LidarStart();
 
@@ -401,10 +409,7 @@ void PointCloudAcquirer::acquireRadar2Loop() {
 
     std::string exit_msg = "雷达B线程退出，name:" + lidarCfg_.lidarB.name + ",ip:" + lidarCfg_.lidarB.lidar_ip;
     LOG_INFO("ACQUIRER", exit_msg);
-
-    if (LidarDataB) {
-    	delete LidarDataB;
-    }
+	LidarDataB->LidarStop();
 }
 
 void PointCloudAcquirer::acquireCamera1Loop() {

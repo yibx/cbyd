@@ -3,12 +3,22 @@
 #include <iomanip>
 #include <cstring>
 #include <algorithm>
+#include "Logger.h"
 #include "rapidjson/document.h"
 #include "rapidjson/writer.h"
 #include "rapidjson/stringbuffer.h"
 
 using namespace rapidjson;
 using namespace nlohmann;
+
+namespace {
+void stopLoopWhenRequested(htimer_t* timer) {
+    auto* stop_requested = static_cast<std::atomic<bool>*>(hevent_userdata(timer));
+    if (stop_requested && stop_requested->load()) {
+        hloop_stop(hevent_loop(timer));
+    }
+}
+}
 
 // 自定义Writer，全局强制所有double输出2位小数
 template<typename OutputStream>
@@ -43,24 +53,7 @@ IndustrialMqttClient::IndustrialMqttClient()
 
 IndustrialMqttClient::~IndustrialMqttClient()
 {
-    // 修复核心1：先标记退出，等待线程完全结束，再释放socket资源
-    thread_exit_ = true;
-    is_running_ = false;
-
-    if (mqtt_thread_.joinable())
-    {
-        mqtt_thread_.join();
-    }
-
-    // 线程彻底退出后，安全释放mqtt客户端句柄
-    std::lock_guard<std::mutex> lock(mqtt_mutex_);
-    if (mqtt_cli_ != nullptr)
-    {
-        mqtt_client_disconnect(mqtt_cli_);
-        mqtt_client_stop(mqtt_cli_);
-        mqtt_client_free(mqtt_cli_);
-        mqtt_cli_ = nullptr;
-    }
+    stop();
 }
 
 bool IndustrialMqttClient::init(const MqttConfig& config)
@@ -99,24 +92,26 @@ bool IndustrialMqttClient::start()
 
 void IndustrialMqttClient::stop()
 {
-    std::lock_guard<std::mutex> lock(mqtt_mutex_);
-    if (!is_running_.load())
-        return;
-
-    thread_exit_ = true;
-    is_running_  = false;
-
-    // 修复核心2：仅下发断开指令，不执行free，避免和工作线程并发释放socket
-    if (mqtt_cli_ != nullptr)
+    ConnectionStatusCallback callback;
+    bool was_running = false;
     {
-        mqtt_client_disconnect(mqtt_cli_);
-        mqtt_client_stop(mqtt_cli_);
+        std::lock_guard<std::mutex> lock(mqtt_mutex_);
+        thread_exit_ = true;
+        was_running = is_running_.exchange(false);
+
+        is_connected_ = false;
+        if (was_running) {
+            callback = conn_callback_;
+        }
     }
 
-    is_connected_ = false;
-    if (conn_callback_)
-    {
-        conn_callback_(false);
+    if (callback) {
+        callback(false);
+    }
+
+    if (mqtt_thread_.joinable() &&
+        mqtt_thread_.get_id() != std::this_thread::get_id()) {
+        mqtt_thread_.join();
     }
 }
 
@@ -152,34 +147,60 @@ void IndustrialMqttClient::mqttWorkThread()
 
         mqtt_client_set_callback(new_cli, onMqttEvent);
         mqtt_client_set_userdata(new_cli, this);
+        htimer_t* stop_timer = htimer_add(
+            new_cli->loop, stopLoopWhenRequested, 100, INFINITE);
+        if (!stop_timer) {
+            LOG_ERROR("MQTT", "无法创建 MQTT 停止定时器");
+            hloop_t* loop = new_cli->loop;
+            {
+                std::lock_guard<std::mutex> lock(mqtt_mutex_);
+                if (mqtt_cli_ == new_cli) {
+                    mqtt_client_free(new_cli);
+                    mqtt_cli_ = nullptr;
+                }
+            }
+            hloop_free(&loop);
+            if (!thread_exit_.load()) {
+                reconnect();
+            }
+            continue;
+        }
+        hevent_set_userdata(stop_timer, &thread_exit_);
 
         // 连接Broker
         int ret = mqtt_client_connect(new_cli, config_.host.c_str(), config_.port, config_.enable_ssl);
         if (ret != 0)
         {
-            // 连接失败安全释放
+            hloop_t* loop = nullptr;
             {
                 std::lock_guard<std::mutex> lock(mqtt_mutex_);
                 if (mqtt_cli_ == new_cli)
                 {
+                    loop = new_cli->loop;
                     mqtt_client_free(mqtt_cli_);
                     mqtt_cli_ = nullptr;
                 }
             }
-            reconnect();
+            if (loop) {
+                hloop_free(&loop);
+            }
+            if (!thread_exit_.load()) {
+                reconnect();
+            }
             continue;
         }
 
         // 阻塞事件循环
         mqtt_client_run(new_cli);
 
-        // 连接断开，释放当前客户端句柄
+        // hloop_run owns an AUTO_FREE loop and frees its events before returning.
         {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
             if (mqtt_cli_ == new_cli)
             {
-                mqtt_client_disconnect(mqtt_cli_);
-                mqtt_client_stop(mqtt_cli_);
+                new_cli->io = nullptr;
+                new_cli->timer = nullptr;
+                new_cli->loop = nullptr;
                 mqtt_client_free(mqtt_cli_);
                 mqtt_cli_ = nullptr;
             }
@@ -264,11 +285,12 @@ void IndustrialMqttClient::reconnect()
         stop();
         return;
     }
-    reconnect_attempts_++;
-
     // 修复核心4：指数退避重连，减少高频创建socket
-    int sleep_sec = std::min((1 << reconnect_attempts_.load()), 30);
-    std::this_thread::sleep_for(std::chrono::seconds(sleep_sec));
+    const int attempt = reconnect_attempts_.fetch_add(1) + 1;
+    const int sleep_sec = attempt >= 5 ? 30 : (1 << attempt);
+    for (int i = 0; i < sleep_sec * 10 && !thread_exit_.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
 }
 
 std::string IndustrialMqttClient::generateClientId()

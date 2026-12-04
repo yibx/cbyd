@@ -76,6 +76,11 @@ ConcreteDataOutputter::ConcreteDataOutputter(LockFreeRingQueue<SixDofResult>* q3
 }
 
 ConcreteDataOutputter::~ConcreteDataOutputter() {
+    stop();
+}
+
+void ConcreteDataOutputter::stop() {
+    DataOutputter::stop();
     worker_running_ = false;
     // 唤醒所有等待线程
     task_cv_.notify_all();

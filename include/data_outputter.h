@@ -76,7 +76,7 @@ public:
     virtual ~DataOutputter() = default;
 
     void start();
-    void stop();
+    virtual void stop();
 
 protected:
     // 改为纯虚，由子类实现，消除父类访问子类私有成员问题
@@ -91,6 +91,7 @@ class ConcreteDataOutputter : public DataOutputter {
 public:
     explicit ConcreteDataOutputter(LockFreeRingQueue<SixDofResult>* q3);
     ~ConcreteDataOutputter() override;
+    void stop() override;
 
     // MQTT连接回调
     void connCallback(bool connected);

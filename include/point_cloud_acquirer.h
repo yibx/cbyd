@@ -54,6 +54,7 @@ private:
     std::thread thread_camera1_;
     std::thread thread_camera2_;
     std::atomic<bool> is_running_{false};
+    bool srt_initialized_ = false;
 
     AllLidarConfigs lidarCfg_;
     RadarGlobalConfig monitor_cfg_;

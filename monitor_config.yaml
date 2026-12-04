@@ -30,7 +30,7 @@ base_update_interval_min: 60
 
 # MQTT上报服务配置
 mqtt:
-  host: "192.168.0.17"
+  host: "192.168.0.18"
   port: 1883
   username: "rabbitMq"
   password: "huazhi2026"

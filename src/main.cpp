@@ -3,17 +3,14 @@
 #include "six_dof_calculator.h"
 #include "data_outputter.h"
 #include <chrono>
-#include <signal.h>
-#include <atomic>
+#include <csignal>
 #include <Logger.h>
 #include "version.h"
-// 全局原子标志，用于信号处理
-std::atomic<bool> running{true};
+volatile std::sig_atomic_t stop_requested = 0;
 
 // 信号处理函数
-void sigint_handler(int sig) {
-    running = false;
-    std::cout << "\nReceived Ctrl+C, stopping threads..." << std::endl;
+void sigint_handler(int) {
+    stop_requested = 1;
 }
 
 int main(int argc, char* argv[]) {
@@ -51,21 +48,22 @@ int main(int argc, char* argv[]) {
     calc.start();
     output.start();
 
-    // 持续运行，直到 running 变为 false
-    while (running) {
+    // Keep running until Ctrl+C requests shutdown.
+    while (!stop_requested) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
-    // 收到信号后，按顺序停止所有线程
-    output.stop();
-    calc.stop();
-    fuser.stop();
-    acquirer.stop();
+    std::cout << "\nReceived Ctrl+C, stopping threads..." << std::endl;
 
-    IndustrialLogger::Instance()->Flush();
-    IndustrialLogger::Instance()->Shutdown();
+    // Stop producers before their consumers so downstream workers can finish.
+    acquirer.stop();
+    fuser.stop();
+    calc.stop();
+    output.stop();
 
     LOG_INFO("MAIN", "All threads stopped, exiting");
+    IndustrialLogger::Instance()->Flush();
+    IndustrialLogger::Instance()->Shutdown();
 
     return 0;
 }

@@ -6,7 +6,7 @@ class GetLidarData_LS : public GetLidarData
 {
 public:
 	GetLidarData_LS();
-	~GetLidarData_LS();
+	~GetLidarData_LS() override;
 
 	void LidarRun() override;
 	

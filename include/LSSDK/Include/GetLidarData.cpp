@@ -1,5 +1,25 @@
 #include "GetLidarData.h"
 
+namespace {
+#if defined(__linux__) || defined(__aarch64__) || defined(__x86_64__)
+using LidarSocket = int;
+constexpr LidarSocket kInvalidLidarSocket = -1;
+void closeLidarSocket(LidarSocket socket_fd) {
+    if (socket_fd >= 0) {
+        ::close(socket_fd);
+    }
+}
+#else
+using LidarSocket = SOCKET;
+constexpr LidarSocket kInvalidLidarSocket = INVALID_SOCKET;
+void closeLidarSocket(LidarSocket socket_fd) {
+    if (socket_fd != INVALID_SOCKET) {
+        closesocket(socket_fd);
+    }
+}
+#endif
+}
+
 GetLidarData::GetLidarData() {
 
     for (long int FF = 0; FF < 360000; FF++)
@@ -12,6 +32,7 @@ GetLidarData::GetLidarData() {
 }
 
 GetLidarData::~GetLidarData() {
+    LidarStop();
 }
 
 
@@ -48,43 +69,43 @@ void GetLidarData::setCallbackFunction(FunDataPrt *callbackValue) {
 }
 
 void GetLidarData::LidarStart() {
-    isQuit = false;
-    std::thread t1(&GetLidarData::LidarRun, this);
-    t1.detach();
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (lidarStarted_) {
+        return;
+    }
 
-
-    std::thread m_DataSockT(&GetLidarData::getDataSock, this);
-    m_DataSockT.detach();
-
-    std::thread m_DevSockT(&GetLidarData::getDevSock, this);
-    m_DevSockT.detach();
-
+    isQuit.store(false);
+    lidarStarted_ = true;
+    lidarRunThread_ = std::thread(&GetLidarData::LidarRun, this);
+    dataSockThread_ = std::thread(&GetLidarData::getDataSock, this);
+    devSockThread_ = std::thread(&GetLidarData::getDevSock, this);
 }
 
 void GetLidarData::LidarOfflineDataStar()
 {
-	isQuit = false;
-	std::thread t1(&GetLidarData::LidarRun, this);
-	t1.detach();
+	std::lock_guard<std::mutex> lock(lifecycleMutex_);
+	if (lidarStarted_) {
+		return;
+	}
+
+	isQuit.store(false);
+	lidarStarted_ = true;
+	lidarRunThread_ = std::thread(&GetLidarData::LidarRun, this);
 }
 //obtain data packet port number
 void GetLidarData::getDataSock()
 {
-#if defined(__linux__) || defined(__aarch64__) || defined(__x86_64__)
-    //create socket
-    int m_sock = socket(2, 2, 0);			//create sock
-#else
+#if !defined(__linux__) && !defined(__aarch64__) && !defined(__x86_64__)
 	WORD wVerRequest = MAKEWORD(1, 1);
 	WSADATA wsaData;
 	WSAStartup(wVerRequest, &wsaData);
-		//create socket
-    SOCKET m_sock = socket(2, 2, 0);			//create sock
 #endif
 
-
-	//initialize UDP communication 
-	//create socket
-	m_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	LidarSocket m_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (m_sock == kInvalidLidarSocket) {
+		messFunction("Create mDataPort socket failed!!!\n", 10000);
+		return;
+	}
 	
 	//define address
 	struct sockaddr_in sockAddr;
@@ -128,12 +149,16 @@ void GetLidarData::getDataSock()
     {
         std::string str = "Bind mDataPort failed!!!\n";
         messFunction(str, 10001);
+		closeLidarSocket(m_sock);
+		return;
     }
 
     if (setsockopt(m_sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv)) < 0)
     {
         std::string str = "mDataPort Set SO_RCVTIMEO timeout failed !!!\n";
         messFunction(str, 10002);
+		closeLidarSocket(m_sock);
+		return;
     }
 
     struct sockaddr_in addrFrom;
@@ -182,25 +207,23 @@ void GetLidarData::getDataSock()
 		
 
 	}
+	closeLidarSocket(m_sock);
 }
 
 //Obtain the port number of the device packet
 void GetLidarData::getDevSock()
 {
-#if defined(__linux__) || defined(__aarch64__) || defined(__x86_64__)
-    //create socket
-    int m_sock = socket(2, 2, 0);			//create sock
-#else
+#if !defined(__linux__) && !defined(__aarch64__) && !defined(__x86_64__)
 	WORD wVerRequest = MAKEWORD(1, 1);
 	WSADATA wsaData;
 	WSAStartup(wVerRequest, &wsaData);
-		//create socket
-    SOCKET m_sock = socket(2, 2, 0);			//create sock
 #endif
 
-	//initialize UDP communication //
-	//create socket
-	m_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	LidarSocket m_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (m_sock == kInvalidLidarSocket) {
+		messFunction("Create mDevPort socket failed!!!\n", 10010);
+		return;
+	}
 	
 	//define address
 	struct sockaddr_in sockAddr;
@@ -240,12 +263,16 @@ void GetLidarData::getDevSock()
     {
         std::string str = "Bind mDevPort failed!!!\n";
         messFunction(str, 10011);
+		closeLidarSocket(m_sock);
+		return;
     }
 
     if (setsockopt(m_sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv)) < 0)
     {
         std::string str = "mDevPort Set SO_RCVTIMEO timeout failed !!!\n";
         messFunction(str, 10012);
+		closeLidarSocket(m_sock);
+		return;
     }
 
     struct sockaddr_in addrFrom;
@@ -292,6 +319,7 @@ void GetLidarData::getDevSock()
 
 
 	}
+	closeLidarSocket(m_sock);
 }
 
 std::string GetLidarData::getDataPacketState()
@@ -367,7 +395,22 @@ bool GetLidarData::getLidarParamState(LidarStateParam& mLidarStateParam, std::st
 }
 
 void GetLidarData::LidarStop() {
-    isQuit = true;
+	std::lock_guard<std::mutex> lock(lifecycleMutex_);
+	isQuit.store(true);
+	if (lidarRunThread_.joinable()) {
+		lidarRunThread_.join();
+	}
+	if (dataSockThread_.joinable()) {
+		dataSockThread_.join();
+	}
+	if (devSockThread_.joinable()) {
+		devSockThread_.join();
+	}
+	if (sleepThread_.joinable()) {
+		sleepThread_.join();
+	}
+	lidarStarted_ = false;
+	clearQueue(allDataValue);
 }
 
 
@@ -435,8 +478,16 @@ int  GetLidarData::NegativeToPositive(float value)
 }
 
 void GetLidarData::clearQueue(std::queue<unsigned char *> &m_queue) {
-    std::queue<unsigned char *> empty;
-    swap(empty, m_queue);
+    std::queue<unsigned char *> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        pending.swap(m_queue);
+    }
+
+    while (!pending.empty()) {
+        delete[] pending.front();
+        pending.pop();
+    }
 }
 
 bool GetLidarData::getLidarPerFrameDate(std::shared_ptr<std::vector<MuchLidarData>>& preFrameData, std::string& Info)
@@ -472,15 +523,20 @@ bool GetLidarData::setLidarRotateSpeed(int SpeedValue, std::string& InfoString) 
 void GetLidarData::sleepTime()
 {
 	is_speedFlag = false;
-	std::this_thread::sleep_for(std::chrono::milliseconds(10000));
+	for (int i = 0; i < 100 && !isQuit.load(); ++i) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
 	is_speedFlag = true;
 }
 
 //Start the speed judgement thread
 void GetLidarData::startSleepThread()
 {
-	std::thread t1_Start(&GetLidarData::sleepTime, this);
-	t1_Start.detach();
+	std::lock_guard<std::mutex> lock(lifecycleMutex_);
+	if (sleepThread_.joinable()) {
+		sleepThread_.join();
+	}
+	sleepThread_ = std::thread(&GetLidarData::sleepTime, this);
 }
 
 //set lidar IP
