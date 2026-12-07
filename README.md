@@ -617,3 +617,46 @@ gicp:
   score_radius: 0.55
 ```
 
+## 雷达标定
+
+- 坐标系：**X 沿码头向右，Y 垂直码头指向海里（朝向船），Z 竖直向上**；俯视（看向 Z+）右手定则：绕 Z 正角度 = 逆时针，负角度 = 顺时针。
+- 图里：竖线是码头岸线；船停靠在岸线靠海一侧（Y>0）；雷达 A 在右下、雷达 B 在右上，两个雷达都在岸线后方陆侧（Y<0），雷达的箭头是雷达向前、扫向海面/船舶。
+
+1、先看两个雷达朝向
+雷达自身 X 轴 = 雷达箭头指向（扫描主方向，朝向船）：
+- **雷达 A（右下）**：箭头朝左上（指向海面、船）。
+  在这个俯视里：从 `+X`（向右）往 `+Y`（向海里）逆时针转，对应 `rotate_z > 0`（正值）。和你给的 `rz = 0.871803 rad` 符号一致。
+- **雷达 B（右上）**：箭头朝左下（指向海面、船）。
+  从 `+X` 向右，往海里方向是顺时针偏转，对应 `rotate_z < 0`（负值）。和你给的 `rz = -1.077365 rad` 符号一致。
+
+2、平移的正负
+- `trans[0]`（X）：向右为正 → A 在原点右侧，X 正；B 在原点左侧，X 负。
+- `trans[1]`（Y）：向海里为正；雷达在岸线后方陆地，所以 Y 都是负数。
+- `trans[2]`（Z）：向上为正；Z 微小值按标定结果保留即可。
+
+对应你给的外参：
+```
+lidar_a:
+  trans: [+4.523947, -3.433462, -0.08741]   ✔ 右、陆侧、略低于基准
+  rotate_z_deg: 0.871803 （正值，逆时针，朝向船） ✔
+
+lidar_b:
+  trans: [-4.478518, -3.261041, -0.009265]  ✔ 左、陆侧、接近基准
+  rotate_z_deg: -1.077365（负值，顺时针，朝向船） ✔
+```
+
+3、变换矩阵方向（配合你那段 Eigen 代码）
+```cpp
+// 结果：P_dock = T * P_lidar
+Eigen::Affine3f buildLidarTransform(const RadarExtrinsic& ext) {
+    Eigen::Affine3f trans = Eigen::Affine3f::Identity();
+    trans.translation() = ext.trans;
+    trans.rotate(Eigen::AngleAxisf(rad_z, Eigen::Vector3f::UnitZ()));
+    trans.rotate(Eigen::AngleAxisf(rad_y, Eigen::Vector3f::UnitY()));
+    trans.rotate(Eigen::AngleAxisf(rad_x, Eigen::Vector3f::UnitX()));
+    return trans;
+}
+```
+- 这个矩阵作用：**雷达坐标系点 → 码头世界坐标系点**，方向和图上布局完全匹配；
+- 前提：角度是弧度、旋转顺序（固定世界轴 Z-Y-X）和标定定义一致；
+- 逆变换 `T.inverse()`：码头世界点 → 雷达自身点，用来做投影、目标转到雷达视角。

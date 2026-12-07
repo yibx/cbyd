@@ -62,7 +62,7 @@ void LidarBgDiff::extractForeground(PointCloudPtr in_cloud, PointCloudPtr out_cl
         return;
     }
 
-    // 优化1：先降采样，大幅减少遍历点数
+    // 先降采样，大幅减少遍历点数
     PointCloudPtr down_cloud(new PointCloudT);
     g_voxel_filter.setInputCloud(in_cloud);
     g_voxel_filter.filter(*down_cloud);
@@ -72,7 +72,7 @@ void LidarBgDiff::extractForeground(PointCloudPtr in_cloud, PointCloudPtr out_cl
     std::vector<float> nn_dists(1);
     const double dist_sq_thresh = dist_thresh_ * dist_thresh_; // 预计算距离平方，省去sqrt
 
-    // 优化2：直接比对距离平方，删除sqrt冗余计算
+    // 直接比对距离平方，删除sqrt冗余计算
     for (const auto& pt : *down_cloud)
     {
         bg_kdtree_.nearestKSearch(pt, 1, nn_indices, nn_dists);
@@ -90,7 +90,7 @@ void LidarBgDiff::removeSmallClusters(PointCloudPtr in_cloud, PointCloudPtr out_
     if (!in_cloud || in_cloud->size() < (size_t)min_points)
         return;
 
-    // 优化3：KD-Tree 复用，不每次新建
+    // KD-Tree 复用，不每次新建
     pcl::search::KdTree<PointT>::Ptr tree(new pcl::search::KdTree<PointT>);
     tree->setInputCloud(in_cloud);
 
@@ -158,7 +158,7 @@ ShipMove LidarBgDiff::process(PointCloudPtr raw_cloud, PointCloudPtr ship_cloud,
     double cluster_eps, int cluster_min_pts)
 {
     PointCloudPtr fg_cloud(new PointCloudT);
-    // 1. 背景差分提取前景
+    // 背景差分提取前景
     extractForeground(raw_cloud, fg_cloud);
     if (fg_cloud->empty())
     {
@@ -166,14 +166,14 @@ ShipMove LidarBgDiff::process(PointCloudPtr raw_cloud, PointCloudPtr ship_cloud,
         return empty_pose;
     }
 
-    // 2. 聚类去噪
+    // 聚类去噪
     removeSmallClusters(fg_cloud, ship_cloud, cluster_eps, cluster_min_pts);
 
-    // 3. 计算位姿
+    // 计算位姿
     return calculateShipPose(ship_cloud);
 }
 
-// ===================== 新增：监测参数配置实现 =====================
+// 监测参数配置实现
 void LidarBgDiff::setStableFrameCount(int frame_cnt)
 {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -192,11 +192,11 @@ void LidarBgDiff::setMinValidShipPoints(int min_pts)
     min_valid_ship_pts_ = min_pts;
 }
 
-// ===================== 新增：核心状态判定逻辑 =====================
+// 核心状态判定逻辑
 ShipMonitorStatus LidarBgDiff::judgeShipStatus(const ShipMove& cur_pose, int ship_pts)
 {
     std::lock_guard<std::mutex> lock(mtx_);
-    // 条件1：无船舶/点数不足 → 判定离开
+    // 无船舶/点数不足 → 判定离开
     if (!cur_pose.has_ship || ship_pts < min_valid_ship_pts_)
     {
         center_history_.clear(); // 清空历史缓存

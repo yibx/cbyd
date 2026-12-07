@@ -238,7 +238,7 @@ void PointCloudAcquirer::acquireRadar1Loop() {
 
         auto now_tp = std::chrono::steady_clock::now();
         double sec_f_diff = duration<double>(now_tp - last_base_update_tp_).count();
-        if ((lidarCfg_.debug_save) && (sec_f_diff >= 3600)) {
+        if ((lidarCfg_.debug_save) && (sec_f_diff >= 5)) {
 	    last_base_update_tp_ = now_tp;
             const std::string pcd_dir = "./pcd_debug";
             MakeDirLinux(pcd_dir);
