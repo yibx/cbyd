@@ -441,26 +441,36 @@ void GetLidarData::sendLidarData() {
 }
 
 void GetLidarData::CollectionDataArrive(void *pData, uint16_t len) {
-    if (len >= 1206) {
-        unsigned char *dataV = new unsigned char[1212];
-        memset(dataV, 0, 1212);
-        memcpy(dataV, pData, len);
-        m_mutex.lock();
-        allDataValue.push(dataV);
-        m_mutex.unlock();
+    if (len < 1206 || len > LidarPacket{}.size()) {
+        return;
+    }
 
-        if ((dataV[0] == 0x00 || dataV[0] == 0xa5) && dataV[1] == 0xff && dataV[2] == 0x00 && dataV[3] == 0x5a) {
+    LidarPacket packet{};
+    memcpy(packet.data(), pData, len);
 
-            m_mutex.lock();
-            memcpy(dataDev, pData, 1206);
+    std::uint64_t dropped_count = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (allDataValue.size() >= kMaxQueuedLidarPackets) {
+            allDataValue.pop();
+            dropped_count = droppedLidarPacketCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+        allDataValue.push(packet);
+
+        if ((packet[0] == 0x00 || packet[0] == 0xa5) &&
+            packet[1] == 0xff && packet[2] == 0x00 && packet[3] == 0x5a) {
+            memcpy(dataDev, packet.data(), 1206);
             ip_sa = std::to_string(dataDev[10]) + "." +
                     std::to_string(dataDev[11]) + "." +
                     std::to_string(dataDev[12]) + "." +
                     std::to_string(dataDev[13]);
-    
             islidarDevCome = true;
-            m_mutex.unlock();
         }
+    }
+
+    if (dropped_count == 1 || (dropped_count > 0 && dropped_count % 10000 == 0)) {
+        messFunction("雷达接收队列已满，丢弃最旧数据包；累计丢包数: " +
+                     std::to_string(dropped_count), 10033);
     }
 }
 
@@ -477,17 +487,10 @@ int  GetLidarData::NegativeToPositive(float value)
     }
 }
 
-void GetLidarData::clearQueue(std::queue<unsigned char *> &m_queue) {
-    std::queue<unsigned char *> pending;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        pending.swap(m_queue);
-    }
-
-    while (!pending.empty()) {
-        delete[] pending.front();
-        pending.pop();
-    }
+void GetLidarData::clearQueue(std::queue<LidarPacket> &m_queue) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::queue<LidarPacket> empty;
+    m_queue.swap(empty);
 }
 
 bool GetLidarData::getLidarPerFrameDate(std::shared_ptr<std::vector<MuchLidarData>>& preFrameData, std::string& Info)

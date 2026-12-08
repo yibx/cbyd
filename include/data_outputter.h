@@ -131,7 +131,7 @@ private:
     std::mutex hist_mtx_;
     std::deque<ShipPosRecord> pos_history_;
 
-    // 分离线程无锁任务队列：构造时传入容量，修复无默认构造报错
+    // 分离线程有界任务队列：构造时传入容量
     LockFreeRingQueue<DbShipData> db_task_queue_;
     LockFreeRingQueue<SixDofResult> solve_task_queue_;
     LockFreeRingQueue<MqttShipData> mqtt_task_queue_;

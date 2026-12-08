@@ -10,6 +10,9 @@
 #include "Logger.h" 
 #include "file_clean.h"
 
+#include <cstdio>
+#include <sstream>
+
 using SM = SystemStateManager;
 
 using namespace std;
@@ -139,6 +142,15 @@ PointCloudT::Ptr loadPcdFile(const std::string& pcd_path) {
     return cloud;
 }
 
+bool pingIp(const std::string& ip, int timeout_sec = 2, int count = 2) {
+    std::ostringstream cmd;
+    // -W 超时，-c 发包数量；linux ping命令
+    cmd << "ping -W " << timeout_sec << " -c " << count << " " << ip << " > /dev/null 2>&1";
+    int ret = std::system(cmd.str().c_str());
+    // system返回0代表执行成功 ping收到回复；非0代表超时/不可达
+    return (ret == 0);
+}
+
 // ------------------------------
 // 雷达 A 独立线程 → 写队列 A
 // ------------------------------
@@ -166,49 +178,82 @@ void PointCloudAcquirer::acquireRadar1Loop() {
     bool lidar_running = false;
     int lidar_check_count = 0;
     bool lidar_first_check = true;
+    int lidar_pkg_error_count = 0;
 
     while (is_running_) {
-        // 获取雷达状态
-        lidar_running = LidarDataA->getLidarParamState(state, info);
-	    // 五秒监测
+        // 五秒监测
         if (lidar_first_check || (lidar_check_count % DELAY_CHECK_LIDAR == 0)) {
-            this_thread::sleep_for(seconds(SLEEP_NO_LIDAR_DATA));
-            bool ok = LidarDataA->getLidarParamState(state, info);
-            std::cout << "状态:" << lidar_running << " " << ok << std::endl;
-            if (lidar_first_check || (lidar_running != ok)) {
-                if(ok) {
-                    std::string state_msg = lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + "雷达状态正常";
-                    LOG_INFO("ACQUIRER", state_msg);
-                    SM::instance().reportError(
-                        ModuleType::ACQUIRER,
-                        ErrorLevel::STATUS_OK,
-                        state_msg
-                    );
-                } else {
-                    std::string state_msg = lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + "雷达状态获取失败";
-                    LOG_ERROR("ACQUIRER", state_msg);
-
-                    SM::instance().reportError(
-                        ModuleType::ACQUIRER,
-                        ErrorLevel::STATUS_ERROR,
-                       	state_msg
-                    );
-                    continue;
-                }
+            std::this_thread::sleep_for(std::chrono::seconds(SLEEP_NO_LIDAR_DATA));
+        
+            std::string lidar_ip = lidarCfg_.lidarA.lidar_ip;
+            bool ping_ok = pingIp(lidar_ip, 2, 2);
+        
+            if (!ping_ok)
+            {
+                // ping不通，判定雷达离线
+                std::string state_msg = lidarCfg_.lidarA.name + ",ip:" + lidar_ip + " ping不通，雷达判定离线";
+                LOG_ERROR("ACQUIRER", state_msg);
+                SM::instance().reportError(
+                    ModuleType::ACQUIRER,
+                    ErrorLevel::STATUS_ERROR,
+                    state_msg
+                );
+                continue;
             }
-            lidar_check_count = 0;
-            lidar_running = ok;
+            else
+            {
+                // ping通：网络层可达，再读取sdk状态（注意：sdk返回ok只是有旧缓存，不能代表业务正常）
+                LidarStateParam state;
+                std::string info;
+                bool sdk_get_ok = LidarDataA->getLidarParamState(state, info);
+            
+                std::cout << "ping_ok:" << ping_ok << " sdk_get_ok:" << sdk_get_ok << std::endl;
+            
+                if (lidar_first_check || (lidar_running != sdk_get_ok))
+                {
+                    if(sdk_get_ok)
+                    {
+                        std::string state_msg = lidarCfg_.lidarA.name + ",ip:" + lidar_ip + " ping通，获取雷达状态缓存成功";
+                        LOG_INFO("ACQUIRER", state_msg);
+                        SM::instance().reportError(
+                            ModuleType::ACQUIRER,
+                            ErrorLevel::STATUS_OK,
+                            state_msg
+                        );
+                    }
+                    else
+                    {
+                        std::string state_msg = lidarCfg_.lidarA.name + ",ip:" + lidar_ip + " ping通，但尚未收到雷达设备包";
+                        LOG_WARN("ACQUIRER", state_msg);
+                        SM::instance().reportError(
+                            ModuleType::ACQUIRER,
+                            ErrorLevel::STATUS_OK,
+                            state_msg
+                        );
+                    }
+                }
+                lidar_check_count = 0;
+                lidar_running = sdk_get_ok;
+            }
+        
+            lidar_first_check = false;
         }
-        lidar_first_check = false;
         lidar_check_count++;
+
         
         // 数据包监测
         if (!LidarDataA->isFrameOK) {
             this_thread::sleep_for(seconds(SLEEP_NO_LIDAR_DATA));
+            lidar_pkg_error_count++;
             std::string state_msg = lidarCfg_.lidarA.name + ",ip:" + lidarCfg_.lidarA.lidar_ip + "获取雷达数据包都是0，没有船舶停靠";
             LOG_ERROR("ACQUIRER", state_msg);
+            if (lidar_pkg_error_count % DELAY_CHECK_LIDAR == 0) {
+                lidar_first_check = true; // 触发状态检查
+                lidar_pkg_error_count = 0;
+            }
             continue;
         }
+        lidar_pkg_error_count = 0;
 
         shared_ptr<vector<MuchLidarData>> temp;
         string info;

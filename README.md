@@ -660,3 +660,253 @@ Eigen::Affine3f buildLidarTransform(const RadarExtrinsic& ext) {
 - 这个矩阵作用：**雷达坐标系点 → 码头世界坐标系点**，方向和图上布局完全匹配；
 - 前提：角度是弧度、旋转顺序（固定世界轴 Z-Y-X）和标定定义一致；
 - 逆变换 `T.inverse()`：码头世界点 → 雷达自身点，用来做投影、目标转到雷达视角。
+
+
+
+
+## PCL 裁剪
+
+核心思路：**编译时关掉不需要的模块、依赖、可选第三方；再按需只链接目标组件；最后剔除 VTK、CUDA 这类重依赖**，而不是把整个 PCL 全部编译打包。
+
+### 1. 先分清模块
+PCL 的模块列表（常用）：
+- 必用轻量：`common`（点结构、基础数学）、`io`（读写 pcd、ply）、`filters`（VoxelGrid、统计去噪）、`kdtree`、`octree`
+- 按需：`features`（FPFH、法向）、`registration`（ICP）、`segmentation`（RANSAC）、`surface`
+- 很重、大部分嵌入式不需要：`visualization`（VTK 依赖大户）、`tools`、`examples`、`tests`、`cuda`、`gpu`
+
+裁剪第一原则：**能不用的模块直接不编译**。
+
+### 2. CMake 开关（最关键）
+PCL 源码编译时通过 `-D` 控制，一套安全裁剪基准：
+```bash
+cmake .. \
+  -DBUILD_visualization=OFF \
+  -DBUILD_tools=OFF \
+  -DBUILD_examples=OFF \
+  -DBUILD_tests=OFF \
+  -DBUILD_gpu=OFF \
+  -DBUILD_cuda=OFF \
+  -DWITH_VTK=OFF \
+  -DWITH_CUDA=OFF \
+  -DWITH_QT=OFF \
+  -DWITH_OPENGL=OFF \
+  -DWITH_PCAP=OFF \
+  -DWITH_LIBUSB=OFF \
+  -DWITH_OPENNI=OFF \
+  -DWITH_OPENNI2=OFF \
+  -DWITH_ENSENSO=OFF \
+  -DWITH_DSSDK=OFF \
+  -DWITH_RSSDK=OFF
+```
+
+- `BUILD_xxx`：控制是否编译该模块；
+- `WITH_xxx`：控制是否引入外部可选依赖；
+- 关掉 `WITH_VTK` 之后，`visualization` 模块基本就无法编译，也省掉 VTK 庞大依赖链。
+
+如果你只需要滤波 + 点云读写，可以进一步：
+```bash
+-DBUILD_features=OFF \
+-DBUILD_registration=OFF \
+-DBUILD_segmentation=OFF \
+-DBUILD_surface=OFF
+```
+
+### 3. 依赖裁剪
+PCL 硬依赖：`Eigen`、`Boost`、`FLANN`。
+- Eigen：头文件，体积很小，基本保留；
+- Boost：PCL 很多版本只需要 boost 头文件（chrono、filesystem 等），可以只部署头文件，不部署 boost 动态库；新版本 PCL 逐步减少 boost；
+- FLANN：如果只用 kdtree，评估是否可以替换成 `nanoflann`，完全去掉 FLANN。
+
+可选依赖全部关闭：VTK、PCAP、各种深度相机 SDK。
+
+### 4. 链接层面裁剪（工程侧）
+
+不要直接 `find_package(PCL REQUIRED)`，它会把全部找到的组件拉进来。
+
+显式指定需要的组件：
+```cmake
+find_package(PCL REQUIRED COMPONENTS common io filters kdtree)
+```
+然后只链接：
+```cmake
+target_link_libraries(your_app PRIVATE ${PCL_LIBRARIES})
+```
+
+如果是 C++ 静态交付：
+- 编译 PCL 为静态库 `-DBUILD_SHARED_LIBS=OFF`；
+- 再用 `ldd` 检查输出程序，剔除不需要的动态依赖；
+- 注意：静态链接会增加程序体积，适合嵌入式离线部署。
+
+### 5. 源码/头文件层面进一步精简
+
+适合非常苛刻的嵌入式：
+- 编译完成后，只保留 `include/pcl` 里你用到模块对应的头文件；
+- 移除 `pcl/visualization`、`pcl/gpu` 等目录；
+- 不推荐手动删源码，优先用 CMake 开关。
+
+### 6. 替代方案
+
+如果业务只是：下采样、直通滤波、统计去噪、简单 ICP 粗配准，裁剪完 PCL 依然偏大，工业上常用替换：
+- `nanoflann`：KNN，替代 PCL kdtree；
+- Eigen 手写简单几何、滤波；
+- `Open3D` 按需编译（但它本身也不轻）；
+- 自研点云算子。
+
+### 7. 验证裁剪结果
+编译完成后两条检查命令：
+```bash
+# 看库大小
+du -sh lib/*
+# 看程序依赖，确认没有 VTK、CUDA 等
+ldd your_program
+```
+
+### 8. 风险提醒
+- 关掉模块后，对应头文件、类（比如 `pcl::visualization`、`pcl::IterativeClosestPoint`）就不能用；
+- 不同 PCL 版本 CMake 变量名字略有差异，以对应版本 `CMakeLists.txt` 为准；
+- 交叉编译 ARM 时，还要保证 Eigen、Boost、FLANN 也是交叉编译版本，不然裁剪再好也会链接失败。
+
+
+## 最小裁剪 PCL 编译脚本
+
+目标：只保留 `common / io / filters / kdtree`，关闭 VTK、可视化、GPU、相机驱动、示例、测试。
+
+> 前提说明
+> 1. 你已经准备好交叉编译工具链，示例使用 `aarch64-linux-gnu-gcc` / `aarch64-linux-gnu-g++`；
+> 2. 前置依赖：Eigen、Boost（头文件版优先）、FLANN 也需要是交叉编译版本；
+> 3. 版本参考：PCL 1.12 / 1.13 稳定；新版变量名可能微调，以源码 `CMakeOptions.cmake` 为准；
+> 4. 路径改成你自己的工具链、安装目录。
+
+### 1. 工具链文件 `aarch64-toolchain.cmake`
+```cmake
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+
+set(TOOLCHAIN_ROOT "/opt/gcc-aarch64-linux-gnu")
+set(CMAKE_C_COMPILER "${TOOLCHAIN_ROOT}/bin/aarch64-linux-gnu-gcc")
+set(CMAKE_CXX_COMPILER "${TOOLCHAIN_ROOT}/bin/aarch64-linux-gnu-g++")
+
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+```
+
+### 2. 编译脚本 `build_pcl_min_arm.sh`
+```bash
+#!/bin/bash
+set -e
+
+# ========= 配置项，按需修改 =========
+PCL_SRC_DIR="/path/to/pcl-source"
+INSTALL_DIR="/path/to/pcl-aarch64-min"
+TOOLCHAIN_FILE="./aarch64-toolchain.cmake"
+
+# 前置依赖安装路径（Eigen、Boost、FLANN 交叉编译产物）
+EIGEN_ROOT="/path/to/eigen-aarch64"
+BOOST_ROOT="/path/to/boost-aarch64"
+FLANN_ROOT="/path/to/flann-aarch64"
+# ===================================
+
+BUILD_DIR="${PCL_SRC_DIR}/build_arm_min"
+rm -rf "${BUILD_DIR}"
+mkdir -p "${BUILD_DIR}"
+cd "${BUILD_DIR}"
+
+cmake "${PCL_SRC_DIR}" \
+  -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN_FILE}" \
+  -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON \
+  \
+  # 只编译需要的模块
+  -DBUILD_common=ON \
+  -DBUILD_io=ON \
+  -DBUILD_filters=ON \
+  -DBUILD_kdtree=ON \
+  -DBUILD_features=OFF \
+  -DBUILD_registration=OFF \
+  -DBUILD_segmentation=OFF \
+  -DBUILD_surface=OFF \
+  -DBUILD_keypoints=OFF \
+  -DBUILD_ml=OFF \
+  -DBUILD_octree=OFF \
+  -DBUILD_recognition=OFF \
+  -DBUILD_stereo=OFF \
+  -DBUILD_tracking=OFF \
+  -DBUILD_visualization=OFF \
+  \
+  # 关闭示例、测试、工具、GPU、CUDA
+  -DBUILD_examples=OFF \
+  -DBUILD_tests=OFF \
+  -DBUILD_tools=OFF \
+  -DBUILD_gpu=OFF \
+  -DBUILD_cuda=OFF \
+  \
+  # 关闭所有可选第三方依赖
+  -DWITH_VTK=OFF \
+  -DWITH_QT=OFF \
+  -DWITH_OPENGL=OFF \
+  -DWITH_PCAP=OFF \
+  -DWITH_LIBUSB=OFF \
+  -DWITH_OPENNI=OFF \
+  -DWITH_OPENNI2=OFF \
+  -DWITH_ENSENSO=OFF \
+  -DWITH_DSSDK=OFF \
+  -DWITH_RSSDK=OFF \
+  -DWITH_PNG=OFF \
+  -DWITH_JPEG=OFF \
+  -DWITH_TIFF=OFF \
+  \
+  # 引导 CMake 找到交叉编译好的依赖
+  -DEIGEN_INCLUDE_DIR="${EIGEN_ROOT}/include" \
+  -DBOOST_ROOT="${BOOST_ROOT}" \
+  -DFLANN_ROOT="${FLANN_ROOT}"
+
+make -j$(nproc)
+make install
+
+echo "Install done -> ${INSTALL_DIR}"
+```
+
+执行：
+```bash
+chmod +x build_pcl_min_arm.sh
+./build_pcl_min_arm.sh
+```
+
+### 3. 业务工程 CMake 引入（重点）
+不要 `find_package(PCL REQUIRED)` 拉全量，显式指定组件：
+```cmake
+set(PCL_DIR "/path/to/pcl-aarch64-min/share/pcl-1.13")
+find_package(PCL REQUIRED COMPONENTS common io filters kdtree)
+
+include_directories(${PCL_INCLUDE_DIRS})
+link_directories(${PCL_LIBRARY_DIRS})
+add_definitions(${PCL_DEFINITIONS})
+
+target_link_libraries(your_app PRIVATE ${PCL_LIBRARIES})
+```
+
+### 4. 静态库版本
+如果要静态交付，修改 cmake 参数：
+```bash
+-DBUILD_SHARED_LIBS=OFF
+```
+注意：静态链接时，要保证 Boost、FLANN 同样编译为静态，并且处理好 `--whole-archive` 顺序问题，ARM 静态链接坑更多。
+
+### 5. 校验裁剪结果
+编译安装完成后：
+```bash
+# 查看库体积
+du -sh ${INSTALL_DIR}/lib
+# 查看程序依赖，确认没有 VTK、OpenGL 等重依赖
+aarch64-linux-gnu-ldd your_app
+```
+
+### 6. 常见问题
+
+- 如果只做简单 KNN，评估把 FLANN 替换成 nanoflann，直接砍掉 FLANN 依赖；
+- 部分旧版 PCL 模块开关名字不一样，报错时看源码 `CMakeOptions.cmake`；
+- 交叉编译 Boost 尽量只编译头文件库，减少 `.so` 依赖；
+- 如果是 32 位 ARM（armhf），把工具链和 `CMAKE_SYSTEM_PROCESSOR` 改成对应。

@@ -23,7 +23,7 @@ void DataOutputter::stop() {
     SM::instance().setState(SystemState::IDLE);
 }
 
-// 初始化列表给所有无锁队列传入对应容量，修复缺少构造参数报错
+// 初始化列表为各有界队列传入对应容量
 ConcreteDataOutputter::ConcreteDataOutputter(LockFreeRingQueue<SixDofResult>* q3)
     : DataOutputter(q3),
       db_task_queue_(QueueLimit::DB_MAX_QUEUE),
@@ -101,7 +101,7 @@ void ConcreteDataOutputter::outputLoop() {
             }
 
             SixDofResult r;
-            // 无锁出队，不阻塞循环
+            // 队列出队；无数据时进入短暂等待
             if (queue3_->dequeue(r)) {
                 writeToDatabase(r);
                 pushRealTimeData(r);
@@ -421,7 +421,7 @@ void ConcreteDataOutputter::mqttWorkerLoop() {
                 has_task = true;
                 try {
                     if (mqtt_.isConnected()) {
-                        std::string statusJson = mqtt_.buildDeviceStatusJson(err_msg.ip, err_msg.time_str, err_msg.err_code);
+                        std::string statusJson = mqtt_.buildDeviceStatusJson(pkg.berth_id, err_msg.ip, err_msg.time_str, err_msg.err_code);
                         LOG_INFO("DATA_OUTPUT", statusJson);
                         mqtt_.publish(statusJson, monitor_cfg_.mqtt_cfg.dev_status_topic);
                     }

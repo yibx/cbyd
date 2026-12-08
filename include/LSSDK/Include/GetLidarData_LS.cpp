@@ -26,13 +26,20 @@ void GetLidarData_LS::LidarRun() {
             clearQueue(allDataValue);
             break;
         }
-        if (!allDataValue.empty()) {
+        LidarPacket packet{};
+        bool has_packet = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!allDataValue.empty()) {
+                packet = std::move(allDataValue.front());
+                allDataValue.pop();
+                has_packet = true;
+            }
+        }
+
+        if (has_packet) {
             unsigned char data[1206] = {0};
-            m_mutex.lock();
-            memcpy(data, allDataValue.front(), 1206);
-            delete allDataValue.front();
-            allDataValue.pop();
-            m_mutex.unlock();
+            memcpy(data, packet.data(), sizeof(data));
 
             //obtain the header which is a5 ff 00 5a in a device packet, obtain GPS time and offset value of the optical prism
             if ((data[0] == 0x00 || data[0] == 0xa5) && data[1] == 0xff && data[2] == 0x00 && data[3] == 0x5a)

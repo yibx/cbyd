@@ -38,6 +38,9 @@
 *******************************************************************************/
 
 #include <iostream>
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <thread>
 #include <atomic>
@@ -48,6 +51,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <regex>
 #include <memory>
 
@@ -336,8 +340,12 @@ public:
 #pragma endregion 
 
 protected:
+	using LidarPacket = std::array<unsigned char, 1212>;
+	static constexpr std::size_t kMaxQueuedLidarPackets = 4096;
+
 	std::atomic<bool> isQuit{false};															//a mark that lidar quits
-	std::queue<unsigned char *> allDataValue;													//data cache queue
+	std::queue<LidarPacket> allDataValue;														//bounded data packet queue
+	std::atomic<std::uint64_t> droppedLidarPacketCount_{0};
 	std::mutex m_mutex;																			//lock
 
 	u_int64 timestamp_nsce;																		//timestamp shorter than 1 second in the packet(unit: nanosecond)
@@ -352,7 +360,7 @@ protected:
 	std::shared_ptr<std::vector<MuchLidarData>> LidarPerFrameDatePrt_Send;						// send data
 	
 	UTC_Time m_UTC_Time;																		//obtain the GPS information of device packet
-	void clearQueue(std::queue<unsigned char *>& m_queue);										//clear queue
+	void clearQueue(std::queue<LidarPacket>& m_queue);										//clear queue
 	void sendLidarData();																		//packaging and send data
 	FunDataPrt *callback = NULL;																//callback function pointer--callback data packet
 	std::string time_service_mode = "gps";                                                     //timing method

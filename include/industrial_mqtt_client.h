@@ -47,7 +47,8 @@ public:
         float bowX, float bowY, float bowZ,
         float sternX, float sternY, float sternZ);
 
-    std::string buildDeviceStatusJson(const std::string& deviceIp,
+    std::string buildDeviceStatusJson(const std::string berthId,
+		    		      const std::string& deviceIp,
                                       const std::string& timestamp,
                                       int deviceStatus);
 
@@ -65,6 +66,7 @@ private:
 
 private:
     MqttConfig config_;
+    std::string will_topic_;
     mqtt_client_t* mqtt_cli_ = nullptr;
     std::mutex mqtt_mutex_;
 

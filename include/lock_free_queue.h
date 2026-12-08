@@ -1,59 +1,65 @@
 #ifndef LOCK_FREE_QUEUE_H
 #define LOCK_FREE_QUEUE_H
 
-#include <atomic>
+#include <mutex>
+#include <utility>
 #include <vector>
 #include <stdexcept>
 
+// Thread-safe bounded ring buffer. The mutex also protects producer-side drop-oldest use.
 template <typename T>
 class LockFreeRingQueue {
 public:
     explicit LockFreeRingQueue(size_t capacity)
-        : capacity_(capacity), buffer_(capacity), head_(0), tail_(0) {
+        : capacity_(capacity), buffer_(capacity), head_(0), tail_(0), size_(0) {
         if (capacity == 0) throw std::invalid_argument("Queue capacity must be greater than 0");
     }
 
     bool enqueue(const T& data) {
-        size_t current_tail = tail_.load(std::memory_order_relaxed);
-        size_t next_tail = (current_tail + 1) % capacity_;
-        if (next_tail == head_.load(std::memory_order_acquire)) {
-            return false; // 队列满
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (size_ >= capacity_ - 1) {
+            return false;
         }
-        buffer_[current_tail] = data;
-        tail_.store(next_tail, std::memory_order_release);
+        buffer_[tail_] = data;
+        tail_ = (tail_ + 1) % capacity_;
+        ++size_;
         return true;
     }
 
     bool dequeue(T& data) {
-        size_t current_head = head_.load(std::memory_order_relaxed);
-        if (current_head == tail_.load(std::memory_order_acquire)) {
-            return false; // 队列空
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (size_ == 0) {
+            return false;
         }
-        data = buffer_[current_head];
-        head_.store((current_head + 1) % capacity_, std::memory_order_release);
+        data = std::move(buffer_[head_]);
+        buffer_[head_] = T{};
+        head_ = (head_ + 1) % capacity_;
+        --size_;
         return true;
     }
 
     size_t size() const {
-        size_t current_head = head_.load(std::memory_order_relaxed);
-        size_t current_tail = tail_.load(std::memory_order_relaxed);
-        return (current_tail - current_head + capacity_) % capacity_;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return size_;
     }
 
     bool empty() const {
-        return head_.load(std::memory_order_relaxed) == tail_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(mutex_);
+        return size_ == 0;
     }
 
     bool full() const {
-        size_t next_tail = (tail_.load(std::memory_order_relaxed) + 1) % capacity_;
-        return next_tail == head_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(mutex_);
+        return size_ >= capacity_ - 1;
     }
 
 private:
     const size_t capacity_;
     std::vector<T> buffer_;
-    std::atomic<size_t> head_;
-    std::atomic<size_t> tail_;
+    mutable std::mutex mutex_;
+    size_t head_;
+    size_t tail_;
+    size_t size_;
 };
 
 #endif

@@ -139,8 +139,8 @@ void IndustrialMqttClient::mqttWorkThread()
 
         // 遗嘱消息
         mqtt_message_t will_msg{};
-        std::string will_topic = config_.default_topic + "/will";
-        will_msg.topic  = will_topic.c_str();
+        will_topic_ = config_.default_topic + "/will";
+        will_msg.topic  = will_topic_.c_str();
         will_msg.payload = "Client offline";
         will_msg.qos = config_.qos;
         mqtt_client_set_will(new_cli, &will_msg);
@@ -226,17 +226,6 @@ int IndustrialMqttClient::publish(const std::string& payload, const std::string&
 
 int IndustrialMqttClient::publishInternal(const char* payload, const std::string& topic)
 {
-    // 修复核心3：缩小锁范围，仅临时拷贝cli指针，不长期持有锁阻塞重连
-    mqtt_client_t* cli_tmp = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        cli_tmp = mqtt_cli_;
-    }
-    if (!cli_tmp)
-    {
-        return -2;
-    }
-
     mqtt_message_t msg{};
     msg.topic       = topic.c_str();
     msg.topic_len   = topic.size();
@@ -245,7 +234,13 @@ int IndustrialMqttClient::publishInternal(const char* payload, const std::string
     msg.qos         = config_.qos;
     msg.retain      = 0;
 
-    int mid = mqtt_client_publish(cli_tmp, &msg);
+    std::lock_guard<std::mutex> lock(mqtt_mutex_);
+    if (!mqtt_cli_)
+    {
+        return -2;
+    }
+
+    int mid = mqtt_client_publish(mqtt_cli_, &msg);
     if (mid <= 0)
     {
         return mid;
@@ -270,6 +265,7 @@ void IndustrialMqttClient::onMqttEvent(mqtt_client_t* cli, int type)
             client->is_connected_ = false;
             std::cout << "[MQTT] Disconnected from broker" << std::endl;
             if (client->conn_callback_) client->conn_callback_(false);
+            if (cli->loop) hloop_stop(cli->loop);
             break;
         case MQTT_TYPE_PUBACK:
             break;
@@ -340,15 +336,19 @@ std::string IndustrialMqttClient::buildJson(
     doc.AddMember("shipYaw", keep2(shipYaw), alloc);
 
     Value bowArr(kArrayType);
+    float bowNorm = std::sqrt(bowX * bowX + bowY * bowY + bowZ * bowZ);
     bowArr.PushBack(keep2(bowX), alloc);
     bowArr.PushBack(keep2(bowY), alloc);
     bowArr.PushBack(keep2(bowZ), alloc);
+    bowArr.PushBack(keep2(bowNorm), alloc);
     doc.AddMember("bowAcceleration", bowArr, alloc);
 
     Value sternArr(kArrayType);
+    float sternNorm = std::sqrt(sternX * sternX + sternY * sternY + sternZ * sternZ);
     sternArr.PushBack(keep2(sternX), alloc);
     sternArr.PushBack(keep2(sternY), alloc);
     sternArr.PushBack(keep2(sternZ), alloc);
+    sternArr.PushBack(keep2(sternNorm), alloc);
     doc.AddMember("sternAcceleration", sternArr, alloc);
 
     StringBuffer buf;
@@ -358,12 +358,14 @@ std::string IndustrialMqttClient::buildJson(
 }
 
 std::string IndustrialMqttClient::buildDeviceStatusJson(
+    const std::string berthId,
     const std::string& deviceIp,
     const std::string& timestamp,
     int deviceStatus
 )
 {
     json j;
+    j["berthId"]      = berthId;
     j["deviceIp"]     = deviceIp;
     j["deviceStatus"] = deviceStatus;
     j["timestamp"]    = timestamp;
